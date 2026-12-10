@@ -512,10 +512,19 @@ test: $(TEST_BINS)
 	fi
 	@for t in $(TEST_BINS); do echo "--- $$t ---"; ./$$t || exit 1; done
 
+# .SECONDEXPANSION: 让 prerequisite 里的 $$(TEST_DEPS_$$*) 在**二次展开**时
+# 解析。GNU Make 在 prerequisite 的**第一次**展开阶段还没有绑定 `$*`
+# (pattern stem)，所以 `$(TEST_DEPS_$*)` 会展开成空串 —— 源文件改了也不会
+# 触发重编译，`make test` 会跑**陈旧二进制**并报 ALL PASS（假绿）。
+# 二次展开时 `$*` 已绑定，prerequisite 才是真正的依赖。
+# 注意：这两处必须成对出现 —— 少了 `.SECONDEXPANSION:` 的话
+# `$$(TEST_DEPS_$$*)` 会直接报 "No rule to make target"。
+.SECONDEXPANSION:
+
 # 每个 test/test_*.c 编译成一个独立二进制，**只**链接它自己登记的源文件。
 # 若某个测试忘了登记 TEST_DEPS_<name>，这里响亮失败（而不是悄悄产出一个
 # 不含被测代码、什么都测不到的二进制）。
-test/test_%: test/test_%.c $(TEST_DEPS_$*) $(CORE_HDR)
+test/test_%: test/test_%.c $$(TEST_DEPS_$$*) $(CORE_HDR)
 	@if [ -z "$(strip $(TEST_DEPS_$*))" ]; then \
 	    echo "ERROR: TEST_DEPS_$* is not defined in Makefile." >&2; \
 	    echo "       add a line:  TEST_DEPS_$* := <the src/*.c this test needs>" >&2; \
@@ -537,6 +546,20 @@ clean:
 > 一旦把 `src/*.c` 全量链接进每个测试二进制，后续任务新增的 `src/td_main.c`
 > （含 `main()`）、`src/td_input.c`（依赖 `<linux/input.h>`）、`src/td_ui.c`（依赖 SDL2）
 > 会让宿主 `make test` 整体链接失败。**每个测试只链接 `TEST_DEPS_<名字>` 里显式登记的源文件。**
+
+> **注意 2**：`.SECONDEXPANSION:` 与 pattern rule 里的 `$$(TEST_DEPS_$$*)` 必须**成对存在**，
+> 一个都不能删。原因：GNU Make 在 prerequisite 的**第一次**展开阶段还没绑定 `$*`
+> （pattern stem），所以 `$(TEST_DEPS_$*)` 会展开成**空串** —— 源文件改了也不会触发
+> 重编译，`make test` 会跑**陈旧二进制**并报 `ALL PASS`（假绿，坏代码照样能合进去）。
+> `.SECONDEXPANSION:` 让 prerequisite 在**二次展开**时才解析，此时 `$*` 已绑定。
+> 反过来，删掉 `.SECONDEXPANSION:` 而留着 `$$(TEST_DEPS_$$*)` 会直接报
+> `No rule to make target`。新增测试时**不要**把 `$$(TEST_DEPS_$$*)` 改回 `$(TEST_DEPS_$*)`。
+
+> **注意 3**：宿主 macOS 的 `make` 是 **3.81**，只比较**整秒**时间戳
+> （纳秒精度是 3.82+ 才有的）。这跟 `TEST_DEPS_*` 无关，**显式** prerequisite
+> 也一样：源文件与二进制落在同一秒内时，make 3.81 会认为不需要重建。
+> 写自动化验证脚本时**不要**依赖「同一秒内改源文件 → 立即重建」；
+> 要么用容器里的 make 4.2.1（纳秒精度，无此问题），要么显式 `sleep 1` 以上。
 
 - [ ] **Step 10: 跑宿主测试**
 
@@ -1349,6 +1372,8 @@ make test/test_proto && ./test/test_proto
 `test/test_proto.c` 的依赖已在 Makefile 里预登记为
 `TEST_DEPS_proto := src/td_proto.c src/td_json.c src/td_crypto.c`，
 **不需要**再改 `test:` 目标；只有当 proto 测试需要额外源文件时才动这一行。
+（`TEST_DEPS_*` 既是链接输入，也是 prerequisite —— 改了 `src/td_proto.c`
+会自动触发 `test/test_proto` 重新编译，不会跑到陈旧二进制。）
 
 - [ ] **Step 8: 提交**
 
