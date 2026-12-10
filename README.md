@@ -13,8 +13,8 @@
 | `src/td_ws` — TLS + WebSocket 客户端（证书指纹 pinning） | ✅ 完成 |
 | `src/td_proto` — TwinDesk 协议层（发现/配对/SAS/登录/遥控消息） | ✅ 完成 |
 | `tools/mock_host.js` + `tools/integration_test.js` — 端到端联调 | ✅ 完成 |
-| evdev 手柄输入映射 | 🚧 计划中 |
-| SDL2 界面（发现/配对码/状态） | 🚧 计划中 |
+| `src/td_input` — evdev 手柄输入（FIFO 假设备验证） | ✅ 完成 |
+| `src/td_ui` — SDL2 状态界面（点阵 SAS 码，无外部字体） | ✅ 完成 |
 | 交叉编译与掌机部署 | 🚧 计划中 |
 
 协议核心已与真实 Mac 端（TwinDesk 桌面版）联调通过，并用 TLS 假主机做了全链路回归。
