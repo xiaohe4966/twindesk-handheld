@@ -83,6 +83,15 @@ int main(void) {
     td_sha256_hex((const uint8_t *)big, 1000, got);
     CHECK(strcmp(want, got) == 0, "sha256 of 1000 a's (multi-block)");
 
+    /* SHA-1 只服务 WebSocket 握手的 Sec-WebSocket-Accept 校验（RFC 6455）。 */
+    {
+        uint8_t md[20];
+        char hex[41];
+        td_sha1((const uint8_t *)"abc", 3, md);
+        td_hex_encode(md, 20, hex);
+        CHECK(strcmp(hex, "a9993e364706816aba3e25717850c26c9cd0d89d") == 0, "sha1 of abc");
+    }
+
     /* commit = sha256(nw bytes) hex；nw 与 gen_vectors.js 里的常量一致。 */
     grab_or_die(json, "commit", want, sizeof want);
     {

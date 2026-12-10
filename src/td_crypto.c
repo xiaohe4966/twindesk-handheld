@@ -17,6 +17,11 @@ void td_sha256_hex(const uint8_t *data, size_t len, char out[65]) {
     td_hex_encode(d, 32, out);
 }
 
+void td_sha1(const uint8_t *data, size_t len, uint8_t out[20]) {
+    unsigned int n = 0;
+    EVP_Digest(data, len, out, &n, EVP_sha1(), NULL);
+}
+
 void td_hex_encode(const uint8_t *in, size_t len, char *out) {
     static const char *hex = "0123456789abcdef";
     for (size_t i = 0; i < len; i++) {

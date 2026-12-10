@@ -603,23 +603,30 @@ git commit -m "feat: crypto and JSON primitives with golden vectors from officia
    * 成功返回句柄，失败返回 NULL 并把原因写进 err。 */
   td_ws *td_ws_connect(const char *host, int port, const char *expect_fp,
                        char *err, size_t err_cap);
+  /* 对端证书的 SHA-256 指纹（小写 hex，64 字符）。Task 3 配对时把它交给
+   * td_proto_begin_pair() 算 SAS 码，所以必须能取出来。 */
+  const char *td_ws_peer_fp(const td_ws *w);
   /* 发送一条 JSON 文本消息（自动加掩码）。 */
   int td_ws_send_text(td_ws *w, const char *text);
   /* 读一条文本消息。返回 >0 长度（写入 buf），0 表示超时无消息，-1 表示连接断开。 */
   int td_ws_recv_text(td_ws *w, char *buf, size_t cap, int timeout_ms);
+  /* 未收到 close、未出错时为真。 */
+  int td_ws_alive(const td_ws *w);
   void td_ws_close(td_ws *w);
   ```
 
-- [ ] **Step 1: 给 `td_crypto` 加 sha1 和 base64 解码**
+- [ ] **Step 1: 给 `td_crypto` 加 sha1**
 
 `src/td_crypto.h` 追加：
 
 ```c
+/* 仅用于 WebSocket 握手校验（RFC 6455 规定），不用于任何安全用途。 */
 void td_sha1(const uint8_t *data, size_t len, uint8_t out[20]);
-int  td_base64_decode(const char *in, uint8_t *out, size_t out_cap, size_t *out_len);
 ```
 
-`src/td_crypto.c` 追加实现（用 `EVP_Digest(..., EVP_sha1(), ...)` 和 `EVP_DecodeBlock`；注意 `EVP_DecodeBlock` 不处理 padding，需要自己去掉尾部 `=`）。
+`src/td_crypto.c` 追加实现（用 `EVP_Digest(..., EVP_sha1(), ...)`）。
+
+**不要**加 `td_base64_decode`：握手只需 base64 **编码**（key 与 accept），后续任务也不解码任何 base64。
 
 - [ ] **Step 2: 写 `src/td_ws.h`**
 
@@ -648,12 +655,17 @@ struct td_ws {
     int fd;
     SSL *ssl;
     SSL_CTX *ctx;
-    char buf[65536];   // 待处理的握手/帧数据
-    size_t len;
-    size_t pos;
-    int handshake_done;
+    int alive;          /* 收到 close / 出错后置 0 */
+    char fp[65];        /* 对端证书 sha256 hex，配对时要用 */
+    unsigned char *rbuf; size_t rcap, rlen, rpos;   /* 收包缓冲（动态增长） */
+    char *msg; size_t msg_len, msg_cap;             /* 分片消息拼接 */
 };
 ```
+
+> 实际实现：socket 用**非阻塞** connect + `poll` 超时（连接 5s、TLS/握手 8s），
+> 并设 `TCP_NODELAY`（指针移动要低延迟）。读超时统一的语义是
+> `-1 超时 / -2 断开或出错`，向上映射为 `recv_text` 的 `0 / -1`。
+> 帧缓冲必须动态增长，收帧时 server 端不掩码、客户端必须掩码。
 
 三步：
 
@@ -701,21 +713,25 @@ static int tls_connect(td_ws *w, const char *host, int port, char *err, size_t e
 
 ```c
 static int check_fingerprint(td_ws *w, const char *expect_fp, char *err, size_t err_cap) {
-    X509 *cert = SSL_get_peer_certificate(w->ssl);
+    /* OpenSSL 3.0 起 SSL_get_peer_certificate 已废弃：用 SSL_get1_peer_certificate
+     * （返回引用计数 +1，仍需 X509_free）；容器里的 1.1.1 用旧名字。 */
+    X509 *cert = SSL_get1_peer_certificate(w->ssl);
     if (!cert) { snprintf(err, err_cap, "no peer certificate"); return -1; }
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int dlen = 0;
     X509_digest(cert, EVP_sha256(), digest, &dlen);
-    char hex[65];
-    td_hex_encode(digest, dlen, hex);
+    td_hex_encode(digest, 32, w->fp);   /* 存起来，Task 3 算 SAS 码要用 */
     X509_free(cert);
-    if (expect_fp && *expect_fp && strcmp(expect_fp, hex) != 0) {
-        snprintf(err, err_cap, "certificate changed (expected %s, got %s)", expect_fp, hex);
+    if (expect_fp && *expect_fp && strcmp(expect_fp, w->fp) != 0) {
+        snprintf(err, err_cap, "certificate changed (expected %s, got %s)", expect_fp, w->fp);
         return -1;
     }
     return 0;
 }
 ```
+
+> 实测（对真实 TwinDesk）：`X509_digest(sha256)` 得到的 `c116ba42…` 与发现 beacon 的
+> `fp` 字段逐字符一致（Node 的 `fingerprint256` 就是 sha256(DER)）。
 
 **3c. WebSocket 握手**
 
@@ -760,7 +776,25 @@ setTimeout(() => { console.log('TIMEOUT'); process.exit(1); }, 8000);
 node tools/ws_probe.js 127.0.0.1
 ```
 
-预期：`WS OPEN`（Node 22 内置 WebSocket 默认拒绝自签证书，需要 `--experimental-websocket`？实测 Node 22.12 的内置 `WebSocket` 默认 `rejectUnauthorized: false` 行为可能不同——若报证书错误，改用 `tools/mock_host.js` 里的 `ws` 包做服务端联调）。
+**实测结果**（2026-12-10，对真实 TwinDesk，用 C 端直接跑，已全部通过）：
+
+```bash
+# 注意：td_ws 用到 libssl，宿主链接要比 crypto 测试多一个 -lssl
+cc -std=gnu11 -O2 -Wall -Wextra -I src -I"$(brew --prefix openssl)/include" \
+   -o /tmp/wscheck /tmp/wscheck.c src/td_ws.c src/td_crypto.c \
+   -L"$(brew --prefix openssl)/lib" -lssl -lcrypto
+```
+
+1. `td_ws_connect` 成功，`td_ws_peer_fp` = `c116ba42…`（与 beacon `fp` 一致）；
+2. 发送 `{"t":"ping","ts":…}` 后收到服务端真实文本帧
+   `{"t":"error","code":"bad_message","message":"\"ping\" is not allowed before welcome"}`
+   （符合预期：未 `hello` 前只允许握手类消息；同时证明掩码发送 + 帧解析正确）；
+3. 传错误指纹 → 连接被拒：`certificate changed (expected 000…, got c116ba42…)`；
+4. 什么都不发挂 12s：连接保持存活（服务端每 1s ping，客户端自动回 pong，
+   否则 8s 就被踢），`td_ws_alive` 仍为 1。
+
+> 交叉编译（掌机）时 OpenSSL 静态链接，参数见 Task 8 的 `deploy/build.sh`；
+> 宿主测试只链接 `-lssl -lcrypto` 即可。
 
 - [ ] **Step 5: 提交**
 
