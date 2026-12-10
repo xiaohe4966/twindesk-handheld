@@ -2,6 +2,7 @@
 test/test_crypto
 test/test_json
 test/test_proto
+test/test_keys
 deploy/tdh
 node_modules/
 tools/it_client
