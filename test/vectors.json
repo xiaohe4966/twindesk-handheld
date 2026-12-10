@@ -1,0 +1,14 @@
+{
+  "sha256": {
+    "empty": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "abc": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "long": "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+  },
+  "commit": "a8faed6abbf35c12a4b26e40f6feb19d736d90045c83b9f9a31f638d323e6811",
+  "sas": "811454",
+  "sas_more": [
+    "426293",
+    "233548"
+  ],
+  "nonce_example": "ffeeddccbbaa99887766554433221100"
+}
