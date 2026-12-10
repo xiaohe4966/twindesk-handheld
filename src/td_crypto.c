@@ -1,5 +1,6 @@
 #include "td_crypto.h"
 
+#include <limits.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <stdio.h>
@@ -49,8 +50,26 @@ void td_random(uint8_t *out, size_t len) {
     RAND_bytes(out, (int)len);
 }
 
-void td_base64_encode(const uint8_t *in, size_t len, char *out, size_t out_cap) {
+/* base64 编码。返回 0 成功；容量不足或参数非法返回 -1（不写超出 out_cap 的任何字节）。
+ * 成功时 out 需要至少 4*((len+2)/3)+1 字节（含结尾 NUL）。
+ * 失败时若 out_cap > 0 则把 out[0] 置 '\0'，方便调用者识别。 */
+int td_base64_encode(const uint8_t *in, size_t len, char *out, size_t out_cap) {
+    if (!out) return -1;
+    if (len > 0 && !in) return -1;
+    if (len > (size_t)INT_MAX) return -1; /* EVP_EncodeBlock 的长度参数是 int */
+
+    /* EVP_EncodeBlock 没有容量参数，容量检查必须发生在调用之前。 */
+    size_t need = 4 * ((len + 2) / 3) + 1;
+    if (out_cap < need) {
+        if (out_cap > 0) out[0] = '\0';
+        return -1;
+    }
+
     int n = EVP_EncodeBlock((unsigned char *)out, in, (int)len);
-    if (n < 0 || (size_t)n >= out_cap) { if (out_cap) out[0] = '\0'; return; }
+    if (n < 0 || (size_t)n + 1 > out_cap) {
+        if (out_cap > 0) out[0] = '\0';
+        return -1;
+    }
     out[n] = '\0';
+    return 0;
 }

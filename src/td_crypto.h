@@ -9,6 +9,7 @@ void td_sha256_hex(const uint8_t *data, size_t len, char out[65]);
 void td_hex_encode(const uint8_t *in, size_t len, char *out);
 int  td_hex_decode(const char *hex, uint8_t *out, size_t out_cap, size_t *out_len);
 void td_random(uint8_t *out, size_t len);
-void td_base64_encode(const uint8_t *in, size_t len, char *out, size_t out_cap);
+/* 返回 0 成功，-1 失败（容量不足时不会写超出 out_cap 的字节）。 */
+int  td_base64_encode(const uint8_t *in, size_t len, char *out, size_t out_cap);
 
 #endif

@@ -57,6 +57,17 @@ int main(void) {
         td_json_free(o2);
     }
 
+    /* 超出 int 范围的数字必须回落到 fallback（否则 double->int 是 UB）。 */
+    {
+        const char *big = "{\"a\":1e300,\"b\":-1e300,\"c\":99999999999999999999}";
+        td_json *bv = td_json_parse(big, strlen(big));
+        CHECK(bv != NULL, "parse out-of-range numbers");
+        CHECK(td_json_get_int(bv, "a", 42) == 42, "huge number falls back instead of UB");
+        CHECK(td_json_get_int(bv, "b", 42) == 42, "huge negative number falls back instead of UB");
+        CHECK(td_json_get_int(bv, "c", 42) == 42, "huge integer literal falls back instead of UB");
+        td_json_free(bv);
+    }
+
     printf(failures ? "\n%d FAILURES\n" : "\nALL PASS\n", failures);
     return failures ? 1 : 0;
 }

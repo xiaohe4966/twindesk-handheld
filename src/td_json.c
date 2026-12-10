@@ -1,5 +1,7 @@
 #include "td_json.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -398,12 +400,22 @@ const char *td_json_get_str(const td_json *obj, const char *key, const char *fal
 int td_json_get_int(const td_json *obj, const char *key, int fallback) {
     td_json *v = td_json_get(obj, key);
     if (!v) return fallback;
-    if (v->type == TD_JSON_NUM) return (int)v->num;
+    if (v->type == TD_JSON_NUM) {
+        /* 超出 int 可表示范围（或 NaN）时返回 fallback，避免越界转换的未定义行为。 */
+        double d = v->num;
+        if (!(d >= (double)INT_MIN && d <= (double)INT_MAX)) return fallback;
+        return (int)d;
+    }
     /* 兼容把数字写成字符串的服务器字段 */
     if (v->type == TD_JSON_STR && v->str && *v->str) {
         char *endp = NULL;
+        errno = 0;
         long n = strtol(v->str, &endp, 10);
-        if (endp && *endp == '\0') return (int)n;
+        if (errno == ERANGE) return fallback;
+        if (endp && *endp == '\0') {
+            if (n < (long)INT_MIN || n > (long)INT_MAX) return fallback;
+            return (int)n;
+        }
     }
     return fallback;
 }

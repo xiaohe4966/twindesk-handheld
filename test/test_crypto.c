@@ -160,12 +160,51 @@ int main(void) {
     /* base64（RFC 4648 向量） */
     {
         char b64[64];
-        td_base64_encode((const uint8_t *)"", 0, b64, sizeof b64);
+        CHECK(td_base64_encode((const uint8_t *)"", 0, b64, sizeof b64) == 0, "base64 of empty string returns 0");
         CHECK(strcmp(b64, "") == 0, "base64 of empty string");
-        td_base64_encode((const uint8_t *)"hello", 5, b64, sizeof b64);
+        CHECK(td_base64_encode((const uint8_t *)"hello", 5, b64, sizeof b64) == 0, "base64 of hello returns 0");
         CHECK(strcmp(b64, "aGVsbG8=") == 0, "base64 of hello");
-        td_base64_encode((const uint8_t *)"hi!", 3, b64, sizeof b64);
+        CHECK(td_base64_encode((const uint8_t *)"hi!", 3, b64, sizeof b64) == 0, "base64 of hi! returns 0");
         CHECK(strcmp(b64, "aGkh") == 0, "base64 of hi!");
+    }
+
+    /* base64 容量不足：必须返回失败，而且不得写出 out_cap 之外。
+     * buf 后面跟一段哨兵区（guard），被 EVP_EncodeBlock 越界写就会破坏它。 */
+    {
+        struct { char buf[8]; unsigned char guard[64]; } s;
+        memset(s.buf, 0x55, sizeof s.buf);
+        memset(s.guard, 0xAA, sizeof s.guard);
+        uint8_t in20[20];
+        memset(in20, 0xAB, sizeof in20);
+        /* 20 字节 -> 28 个 base64 字符 + NUL = 29 字节，8 字节的缓冲远远不够 */
+        CHECK(td_base64_encode(in20, sizeof in20, s.buf, sizeof s.buf) != 0,
+              "base64 encode fails when out_cap is too small");
+        int guard_ok = 1;
+        for (size_t i = 0; i < sizeof s.guard; i++) {
+            if (s.guard[i] != 0xAA) { guard_ok = 0; break; }
+        }
+        CHECK(guard_ok, "base64 encode does not write past out_cap");
+    }
+
+    /* 精确容量：16 字节 -> 24 个 base64 字符 + NUL = 25 字节 */
+    {
+        uint8_t key[16];
+        memset(key, 0x11, sizeof key);
+        char exact[25];
+        CHECK(td_base64_encode(key, sizeof key, exact, sizeof exact) == 0,
+              "base64 encode succeeds with exact capacity");
+        CHECK(strlen(exact) == 24, "base64 output length is 24 chars");
+
+        struct { char buf[24]; unsigned char guard[64]; } s;
+        memset(s.buf, 0x55, sizeof s.buf);
+        memset(s.guard, 0xAA, sizeof s.guard);
+        CHECK(td_base64_encode(key, sizeof key, s.buf, sizeof s.buf) != 0,
+              "base64 encode fails when out_cap is one byte short");
+        int guard_ok = 1;
+        for (size_t i = 0; i < sizeof s.guard; i++) {
+            if (s.guard[i] != 0xAA) { guard_ok = 0; break; }
+        }
+        CHECK(guard_ok, "base64 encode does not write past out_cap (one byte short)");
     }
 
     /* 随机数：两次取值不应相同 */
