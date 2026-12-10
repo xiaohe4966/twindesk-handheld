@@ -140,11 +140,13 @@ Mac 侧 `mac/pairing.js`：
 SAS 码算法（`shared/protocol.js:607-615`）：
 
 ```
-code = sha256( "macshare-sas-v1" || fpBytes || nwBytes || nmBytes )
+code = sha256( "macshare-sas-v1"(15 字节) || fpBytes(32) || nwBytes(16) || nmBytes(16) )
 取前 4 字节作 uint32 BE，mod 1000000，补齐 6 位
 ```
 
 其中 `fp` 是 Mac 的证书指纹（Node `fingerprint256` 格式 `AB:CD:...`，需 `normFingerprint` 去掉冒号转小写后按 hex 解析）、`nw` 是掌机 nonce、`nm` 是 Mac nonce。
+
+**字节偏移必须是 0 / 15 / 47 / 63**——`"macshare-sas-v1"` 是 15 个字符，写成 16 会多带一个 `'\0'`，算出的码永远对不上且界面不会报错。
 
 **掌机端需要实现 SHA-256**（用于 commit 与 SAS 码）。这是唯一的密码学原语需求。
 
