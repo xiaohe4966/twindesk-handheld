@@ -481,29 +481,62 @@ CFLAGS  ?= -std=gnu11 -O2 -Wall -Wextra
 OPENSSL_CFLAGS := $(shell brew --prefix openssl 2>/dev/null)/include
 OPENSSL_LIBS   := $(shell brew --prefix openssl 2>/dev/null)/lib
 
-# 注意：只列已存在的源文件。td_proto.c 在 Task 3 才出现，
-# 所以下面用 wildcard 让 make 自动发现，避免 Task 1 时链接失败。
-CORE_SRC := $(wildcard src/td_crypto.c src/td_json.c src/td_proto.c)
+# 头文件只作为**依赖**（变更时触发重新编译），不会被链接进二进制。
+CORE_HDR := $(wildcard src/*.h)
 
-test: test/test_crypto test/test_json test/test_proto
-	@echo "--- crypto ---"; ./test/test_crypto
-	@echo "--- json ---";   ./test/test_json
-	@echo "--- proto ---";  ./test/test_proto
+# 测试清单必须从**源文件**推导，而不是从已存在的二进制推导：
+#   - 用二进制推导时，全新 clone / make clean 之后列表为空，for 循环不执行，
+#     `make test` 会“跑 0 个测试却退出 0”；而且新增 test/test_*.c 不会被自动构建。
+#   - 从源文件推导后，新增的 test/test_*.c 会被自动纳入并自动编译，
+#     不需要改 `test:` 目标。
+TEST_SRC  := $(wildcard test/test_*.c)
+TEST_BINS := $(TEST_SRC:%.c=%)
 
-test/test_crypto: test/test_crypto.c src/td_crypto.c src/td_crypto.h
-	$(CC) $(CFLAGS) -I$(OPENSSL_CFLAGS) -o $@ test/test_crypto.c src/td_crypto.c -L$(OPENSSL_LIBS) -lcrypto
+# 每个测试各自需要链接的核心源文件（**逐个显式列出**）。
+# 绝不能把 src/*.c 全部链接进每个测试二进制：后续任务新增的
+#   - src/td_main.c  → 含 int main(void)，每个测试都会 duplicate symbol '_main'
+#   - src/td_input.c → #include <linux/input.h>，宿主 macOS 上头文件不存在
+#   - src/td_ui.c    → 依赖 SDL2，只有容器里才有
+# 只要有一个出现，宿主 `make test` 就会整体链接失败。
+# 新增测试时在这里登记一行：TEST_DEPS_<名字> := <该测试需要的 src/*.c>
+# 登记后 `make test` 会自动构建并运行它；忘记登记会在链接前响亮失败。
+TEST_DEPS_crypto := src/td_crypto.c
+TEST_DEPS_json   := src/td_json.c
+# Task 3 预登记：等 src/td_proto.c 与 test/test_proto.c 出现后自动生效。
+TEST_DEPS_proto  := src/td_proto.c src/td_json.c src/td_crypto.c
 
-test/test_json: test/test_json.c src/td_json.c src/td_json.h
-	$(CC) $(CFLAGS) -o $@ test/test_json.c src/td_json.c
+test: $(TEST_BINS)
+	@if [ -z "$(strip $(TEST_BINS))" ]; then \
+	    echo "ERROR: no test sources found (expected test/test_*.c)" >&2; \
+	    exit 1; \
+	fi
+	@for t in $(TEST_BINS); do echo "--- $$t ---"; ./$$t || exit 1; done
 
-# td_proto.c 依赖 td_json.c 与 td_crypto.c
-test/test_proto: test/test_proto.c src/td_proto.c src/td_proto.h src/td_json.c src/td_json.h src/td_crypto.c src/td_crypto.h
-	$(CC) $(CFLAGS) -I$(OPENSSL_CFLAGS) -o $@ test/test_proto.c src/td_proto.c src/td_json.c src/td_crypto.c -L$(OPENSSL_LIBS) -lcrypto
+# 每个 test/test_*.c 编译成一个独立二进制，**只**链接它自己登记的源文件。
+# 若某个测试忘了登记 TEST_DEPS_<name>，这里响亮失败（而不是悄悄产出一个
+# 不含被测代码、什么都测不到的二进制）。
+test/test_%: test/test_%.c $(TEST_DEPS_$*) $(CORE_HDR)
+	@if [ -z "$(strip $(TEST_DEPS_$*))" ]; then \
+	    echo "ERROR: TEST_DEPS_$* is not defined in Makefile." >&2; \
+	    echo "       add a line:  TEST_DEPS_$* := <the src/*.c this test needs>" >&2; \
+	    exit 1; \
+	fi
+	$(CC) $(CFLAGS) -I$(OPENSSL_CFLAGS) -o $@ $< $(TEST_DEPS_$*) -L$(OPENSSL_LIBS) -lcrypto
 
 .PHONY: test clean
+
+# clean 要删掉 test/test_* 下的**所有**构建产物，包括源文件被删掉后
+# 残留在 test/ 里的陈旧二进制；但必须保留源文件(.c/.h)和向量文件(.json)。
+TEST_ARTIFACTS := $(filter-out %.c %.h %.json,$(wildcard test/test_*))
+
 clean:
-	rm -f test/test_crypto test/test_json test/test_proto
+	rm -f $(sort $(TEST_BINS) $(TEST_ARTIFACTS))
 ```
+
+> **注意**：本 Makefile **不要**再引入 `CORE_SRC := $(wildcard src/*.c)` 之类的写法。
+> 一旦把 `src/*.c` 全量链接进每个测试二进制，后续任务新增的 `src/td_main.c`
+> （含 `main()`）、`src/td_input.c`（依赖 `<linux/input.h>`）、`src/td_ui.c`（依赖 SDL2）
+> 会让宿主 `make test` 整体链接失败。**每个测试只链接 `TEST_DEPS_<名字>` 里显式登记的源文件。**
 
 - [ ] **Step 10: 跑宿主测试**
 
@@ -516,7 +549,10 @@ make test/test_crypto test/test_json
 
 预期：两个都是 `ALL PASS`，且 `SAS code matches official implementation` 一条必须通过。
 
-> 注意：此时 `test/test_proto.c` 还不存在，所以**不要**跑 `make test`（它依赖 proto 测试）。Task 3 完成后才用 `make test` 一次跑全套。
+> 注意：此时 `test/test_proto.c` 还不存在，所以 `make test` **只会**构建并运行当前已存在的
+> `test/test_*.c`（crypto 与 json），可以随时跑。Task 3 加上 `test/test_proto.c` 之后，
+> `make test` 会自动把它纳入，一次跑全套——不需要再改 Makefile 的 `test:` 目标
+> （但**必须**在 `TEST_DEPS_proto` 里登记 proto 测试需要的源文件，已预登记）。
 
 - [ ] **Step 11: 提交**
 
@@ -1308,6 +1344,11 @@ make test/test_proto && ./test/test_proto
 ```
 
 预期 `ALL PASS`。
+
+也可以直接 `make test` 跑全套（crypto + json + proto）。
+`test/test_proto.c` 的依赖已在 Makefile 里预登记为
+`TEST_DEPS_proto := src/td_proto.c src/td_json.c src/td_crypto.c`，
+**不需要**再改 `test:` 目标；只有当 proto 测试需要额外源文件时才动这一行。
 
 - [ ] **Step 8: 提交**
 
