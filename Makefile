@@ -57,9 +57,13 @@ test/test_%: test/test_%.c $$(TEST_DEPS_$$*) $(CORE_HDR)
 
 .PHONY: test clean
 
+# 端到端联调客户端（Task 4）。不参与 make test，由 tools/integration_test.js 调用。
+tools/it_client: tools/it_client.c src/td_ws.c src/td_proto.c src/td_json.c src/td_crypto.c $(CORE_HDR)
+	$(CC) $(CFLAGS) -I$(OPENSSL_CFLAGS) -o $@ tools/it_client.c src/td_ws.c src/td_proto.c src/td_json.c src/td_crypto.c -L$(OPENSSL_LIBS) -lssl -lcrypto
+
 # clean 要删掉 test/test_* 下的**所有**构建产物，包括源文件被删掉后
 # 残留在 test/ 里的陈旧二进制；但必须保留源文件(.c/.h)和向量文件(.json)。
 TEST_ARTIFACTS := $(filter-out %.c %.h %.json,$(wildcard test/test_*))
 
 clean:
-	rm -f $(sort $(TEST_BINS) $(TEST_ARTIFACTS))
+	rm -f $(sort $(TEST_BINS) $(TEST_ARTIFACTS) tools/it_client)
