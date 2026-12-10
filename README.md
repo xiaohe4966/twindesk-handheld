@@ -16,7 +16,7 @@
 | `src/td_input` — evdev 手柄输入（FIFO 假设备验证） | ✅ 完成 |
 | `src/td_ui` — SDL2 状态界面（点阵 SAS 码，无外部字体） | ✅ 完成 |
 | `src/td_main` — 主循环（配对/登录状态机、修饰键、指针、背光、重连） | ✅ 完成 |
-| 交叉编译与掌机部署 | 🚧 计划中 |
+| 交叉编译与掌机部署（arm64 交叉编译 + DarkOS Finder 部署） | ✅ 完成 |
 
 协议核心已与真实 Mac 端（TwinDesk 桌面版）联调通过，并用 TLS 假主机做了全链路回归。
 
@@ -35,11 +35,54 @@ node tools/integration_test.js # 端到端：TLS 假主机 + 真 C 客户端，1
 ## 目录结构
 
 ```
-src/    td_crypto  td_json  td_ws  td_proto
+src/    td_crypto  td_json  td_ws  td_proto  td_input  td_ui  td_keys  td_main
 test/   单元测试 + 黄金向量（由官方实现生成）
 tools/  mock_host.js（TLS 假主机） it_client.c（联调客户端） integration_test.js
+deploy/ build.sh（arm64 交叉编译） deploy_to_handheld.py（DarkOS Finder 部署） tdh.sh
 docs/   设计与实现计划
 ```
+
+## 部署到掌机
+
+```sh
+./deploy/build.sh                          # 生成 deploy/tdh（aarch64，静态链接 OpenSSL）
+python3 deploy/deploy_to_handheld.py       # 上传到 192.168.2.50，注册 PORTS 菜单入口
+```
+
+然后掌机 PORTS 菜单 → 「TwinDesk 遥控」。
+
+## 使用
+
+**Mac 端先做两件事**，否则连上也没反应：
+
+1. TwinDesk › Remote 页，打开开关（默认关闭）。
+2. 系统设置 › 隐私与安全性 › 辅助功能，勾选 TwinDesk。
+
+**配对**：首次启动会扫描局域网里的 Mac，掌机屏幕显示 6 位数字，与 Mac 上 TwinDesk
+配对窗口的数字核对一致后，按掌机 START 确认。之后 token 存在 `/ports/tdh/config.json`，
+再连无需配对。
+
+**按键表**
+
+| 掌机键 | Mac 上 |
+|---|---|
+| 摇杆 | 鼠标移动 |
+| A | 鼠标左键 |
+| B | Escape |
+| X / Y | F / T |
+| L1 / R1（连按加速） | 屏幕背光 + / − |
+| L2 / R2（按住） | Shift / Ctrl 修饰键，可与其它键组合 |
+| SELECT / START | Tab / Enter（START 也用于配对确认） |
+| MODE | 立即重连 |
+| 十字键 | 指针步进 |
+
+**排错**：日志在掌机 `/ports/tdh/stdout.log`，可用 DarkOS Finder 的
+`/api/read?path=/ports/tdh/stdout.log` 读取。常见问题：
+
+- 屏幕一直 SEARCHING：Mac 与掌机不在同一网段，或 TwinDesk 没在运行。
+- 连上但按了没反应：TwinDesk 的 Remote 开关没开（界面会显示原因），或
+  Mac 未授权辅助功能（界面提示 ACCESSIBILITY PERMISSION）。
+- 显示 CERT CHANGED：Mac 重装过 TwinDesk，按提示重新配对即可。
 
 ## 协议要点
 
