@@ -58,6 +58,8 @@ void td_proto_restore(td_proto *p, const char *peer_ip, int peer_port,
 const char *td_proto_sas(const td_proto *p); /* 未算出时为空串 */
 int td_proto_state(const td_proto *p);
 int td_proto_rtt_ms(const td_proto *p);
+/* 最近一条 error 消息的 code（如 "bad_token"），没有则为空串。 */
+const char *td_proto_last_error_code(const td_proto *p);
 
 /* 收到的 ping 是否待回 pong：有待回返回 1 并写出 ts，否则 0。 */
 int td_proto_take_pong(td_proto *p, int *ts);

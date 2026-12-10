@@ -24,6 +24,7 @@ struct td_proto {
     char peer_ip[64];
     int  peer_port;
     char sas[7];
+    char last_error_code[32];
 
     int  state;
     int  pending_pong_ts;
@@ -143,6 +144,7 @@ int td_proto_peer_port(const td_proto *p) { return p ? p->peer_port : TD_PROTO_P
 const char *td_proto_sas(const td_proto *p) { return p ? p->sas : ""; }
 int td_proto_state(const td_proto *p) { return p ? p->state : TD_ST_IDLE; }
 int td_proto_rtt_ms(const td_proto *p) { return p ? p->rtt_ms : 0; }
+const char *td_proto_last_error_code(const td_proto *p) { return p ? p->last_error_code : ""; }
 
 void td_proto_restore(td_proto *p, const char *peer_ip, int peer_port,
                       const char *peer_fp_hex, const char *token,
@@ -296,6 +298,7 @@ int td_proto_handle(td_proto *p, const char *json_text, char *sas_out, size_t sa
         if (p->cb) p->cb(p->ud, "remote_state", json_text);
     } else if (strcmp(t, "error") == 0) {
         p->state = TD_ST_ERROR;
+        copy_str(p->last_error_code, sizeof p->last_error_code, td_json_get_str(m, "code", ""));
         if (p->cb) p->cb(p->ud, "error", td_json_get_str(m, "message", "unknown error"));
     } else if (strcmp(t, "ping") == 0) {
         /* 必须原样回 pong，否则 8 秒后 Mac 端按超时断开。 */

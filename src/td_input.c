@@ -45,6 +45,7 @@ static int find_axis(td_input *in, int code) {
 }
 
 int td_input_axis(td_input *in, int code) {
+    if (!in) return 0;
     int i = find_axis(in, code);
     return i < 0 ? 0 : in->axes[i];
 }

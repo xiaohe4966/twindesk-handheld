@@ -15,6 +15,7 @@
 | `tools/mock_host.js` + `tools/integration_test.js` — 端到端联调 | ✅ 完成 |
 | `src/td_input` — evdev 手柄输入（FIFO 假设备验证） | ✅ 完成 |
 | `src/td_ui` — SDL2 状态界面（点阵 SAS 码，无外部字体） | ✅ 完成 |
+| `src/td_main` — 主循环（配对/登录状态机、修饰键、指针、背光、重连） | ✅ 完成 |
 | 交叉编译与掌机部署 | 🚧 计划中 |
 
 协议核心已与真实 Mac 端（TwinDesk 桌面版）联调通过，并用 TLS 假主机做了全链路回归。

@@ -280,16 +280,21 @@ static int rb_fill(td_ws *w, int timeout_ms) {
     return n;
 }
 
-/* 确保缓冲区中至少有 n 字节。0 成功，-1 超时，-2 关闭/出错（值可直接透传）。 */
+/* 确保缓冲区中至少有 n 字节。0 成功，-1 超时或出错（调用方按 alive 判断），
+ * -2 关闭/内存不足。注意 wait 为 0（非阻塞轮询）时也要先真正读一次 socket。 */
 static int rb_need(td_ws *w, size_t n, long long deadline) {
-    while (w->rlen - w->rpos < n) {
-        int wait = (int)(deadline - now_ms());
-        if (wait <= 0) return -1;
-        int r = rb_fill(w, wait);
+    for (;;) {
+        if (w->rlen - w->rpos >= n) return 0;
+        long long wait = deadline - now_ms();
+        if (wait < 0) wait = 0;
+        int r = rb_fill(w, (int)wait);
         if (r == -1) return -1;
-        if (r <= 0) return -2;
+        if (r == -2) return -2;
+        if (r == 0) {
+            if (wait == 0 || now_ms() >= deadline) return -1;
+            continue;
+        }
     }
-    return 0;
 }
 
 /* 读 HTTP 响应头（到 \r\n\r\n 为止）进 out，多余字节留在缓冲里。

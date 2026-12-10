@@ -1,6 +1,8 @@
 // TwinDesk 掌机端联调用的假主机：完整走 peer 协议的 TLS/WSS 服务端。
 // 用 TLS（自签证书）+ 证书指纹 pinning，和真实 Mac 端一致；指纹打印在 FP= 行。
-// 用法: node tools/mock_host.js [port]   （0 表示随机端口，实际端口打印在 PORT= 行）
+// 用法: node tools/mock_host.js [port] [bind]
+//   port=0 表示随机端口（打印 PORT=）；bind 默认 127.0.0.1。
+//   MOCK_PAIRED="id:token" 可预置一个已配对设备，跳过配对直接测 hello 登录。
 'use strict';
 
 const crypto = require('crypto');
@@ -50,11 +52,13 @@ function sasCode(fpHex, nwHex, nmHex) {
 const { key, cert } = ensureCert();
 const fp = fingerprint(cert);
 const port = parseInt(process.argv[2] || '0', 10);
+const bind = process.argv[3] || '127.0.0.1';
+const seedPaired = process.env.MOCK_PAIRED || '';
 
 const server = https.createServer({ key, cert });
 const wss = new WebSocket.Server({ server });
 
-server.listen(port, '127.0.0.1', () => {
+server.listen(port, bind, () => {
   console.log(`FP=${fp}`);
   console.log(`PORT=${server.address().port}`);
 });
@@ -64,6 +68,10 @@ wss.on('connection', (ws) => {
   let pending = null;       // 进行中的配对 {id,name,commit,nm,nw,code}
   let authed = false;       // hello 通过后为 true
   const paired = new Map(); // deviceId -> token
+  if (seedPaired) {
+    const i = seedPaired.indexOf(':');
+    paired.set(seedPaired.slice(0, i), seedPaired.slice(i + 1));
+  }
 
   const send = (o) => ws.send(JSON.stringify(o));
   const fail = (code, message) => send({ t: 'error', code, message });

@@ -128,6 +128,7 @@ int main(void) {
 
         td_proto_handle(p, "{\"t\":\"error\",\"code\":\"bad_token\",\"message\":\"Not paired with this Mac\"}", NULL, 0);
         CHECK(td_proto_state(p) == TD_ST_ERROR, "error -> ERROR");
+        CHECK(strcmp(td_proto_last_error_code(p), "bad_token") == 0, "error code kept");
 
         td_proto_free(p);
     }
