@@ -29,18 +29,18 @@ int main(void) {
     CHECK(ui != NULL, "create UI with dummy driver");
     if (!ui) return 1;
 
-    /* 未连接：红色顶条，中央有 OFFLINE 字 */
+    /* 未连接：红色顶条，中央有中文状态词 */
     td_ui_set_state(ui, TD_UI_DISCONNECTED, NULL);
     td_ui_render(ui);
     CHECK(rgb(td_ui_pixel(ui, 512, 20)) == 0xC83C3C00u, "disconnected header is red");
     CHECK(rgb(td_ui_pixel(ui, 512, 598)) == 0x28466E00u, "bottom accent bar present");
-    CHECK(count_lit(ui, 380, 240, 644, 300, 0x14141400u) > 100, "OFFLINE word drawn");
+    CHECK(count_lit(ui, 380, 240, 644, 300, 0x14141400u) > 100, "已断开 word drawn");
 
     /* 已连接：绿色顶条 */
     td_ui_set_state(ui, TD_UI_CONNECTED, NULL);
     td_ui_render(ui);
     CHECK(rgb(td_ui_pixel(ui, 512, 20)) == 0x3CB45A00u, "connected header is green");
-    CHECK(count_lit(ui, 300, 240, 724, 300, 0x14201A00u) > 100, "CONNECTED word drawn");
+    CHECK(count_lit(ui, 300, 240, 724, 300, 0x14201A00u) > 100, "已连接 word drawn");
 
     /* 需要核对配对码：大号 6 位数字，且 hint 显示 */
     td_ui_set_state(ui, TD_UI_NEED_CODE, NULL);
@@ -54,11 +54,16 @@ int main(void) {
     td_ui_render(ui);
     CHECK(count_lit(ui, 267, 211, 757, 309, 0x10101000u) == 0, "no digits without code");
 
-    /* 拒绝：红条 + 原因文字 */
-    td_ui_set_state(ui, TD_UI_REFUSED, "remote is off on this computer");
+    /* 拒绝：红条 + 原因文字（中文） */
+    td_ui_set_state(ui, TD_UI_REFUSED, "电脑未开启遥控开关");
     td_ui_render(ui);
     CHECK(rgb(td_ui_pixel(ui, 512, 20)) == 0xC83C3C00u, "refused header is red");
     CHECK(count_lit(ui, 200, 330, 824, 370, 0x1A101000u) > 100, "refused detail drawn");
+
+    /* 中英混排：ASCII 与中文都要画出来 */
+    td_ui_set_state(ui, TD_UI_DISCONNECTED, "请按 START 确认");
+    td_ui_render(ui);
+    CHECK(count_lit(ui, 200, 330, 824, 370, 0x14141400u) > 100, "mixed CN/ASCII detail drawn");
 
     /* 对端信息带（名字小写 -> 自动转大写） */
     td_ui_set_state(ui, TD_UI_CONNECTED, NULL);

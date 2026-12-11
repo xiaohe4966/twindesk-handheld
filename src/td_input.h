@@ -18,6 +18,8 @@ typedef struct td_input td_input;
 
 /* 打开一个 evdev 设备（非阻塞）。失败返回 NULL。 */
 td_input *td_input_open(const char *path);
+/* 打开目录下所有 eventN 设备（非阻塞），用于手柄不一定是 event0 的设备。 */
+td_input *td_input_open_dir(const char *dir);
 void td_input_close(td_input *in);
 void td_input_set_cb(td_input *in, td_input_cb cb, void *ud);
 /* 读所有待处理事件，依次回调。非阻塞。 */

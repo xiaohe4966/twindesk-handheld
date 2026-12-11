@@ -1,4 +1,5 @@
 #include "td_ui.h"
+#include "td_font.h"
 
 #include <SDL2/SDL.h>
 #include <stdio.h>
@@ -113,6 +114,85 @@ static int text_width(const char *s, int scale) {
     return n > 0 ? n * 6 * scale - scale : 0;
 }
 
+/* ---------------- UTF-8 与中文点阵 ---------------- */
+
+static const char *utf8_next(const char *s, uint32_t *cp) {
+    unsigned char c = (unsigned char)*s;
+    if (c < 0x80) { *cp = c; return s + 1; }
+    int n = (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+    if (!n) { *cp = c; return s + 1; }
+    uint32_t v = c & (0xFF >> (n + 1));
+    for (int i = 1; i < n; i++) {
+        unsigned char cc = (unsigned char)s[i];
+        if ((cc >> 6) != 0x2) { *cp = c; return s + 1; }
+        v = (v << 6) | (cc & 0x3F);
+    }
+    *cp = v;
+    return s + n;
+}
+
+/* 画一行混合文字：ASCII 用 5x7 点阵，中文用 24x24 点阵。返回占用宽度。 */
+static int draw_text_mixed(td_ui *ui, int x, int y, const char *s,
+                           int ascii_scale, int cn_scale, uint8_t r, uint8_t g, uint8_t b) {
+    SDL_SetRenderDrawColor(ui->ren, r, g, b, 255);
+    for (const char *p = s; p && *p;) {
+        uint32_t cp = 0;
+        p = utf8_next(p, &cp);
+        if (cp == ' ') { x += 6 * ascii_scale; continue; }
+        if (cp < 0x80) {
+            const uint8_t *rows = glyph_rows((char)cp);
+            for (int row = 0; row < 7; row++)
+                for (int col = 0; col < 5; col++)
+                    if (rows[row] & (1u << (4 - col))) {
+                        SDL_Rect px = { x + col * ascii_scale, y + row * ascii_scale, ascii_scale, ascii_scale };
+                        SDL_RenderFillRect(ui->ren, &px);
+                    }
+            x += 6 * ascii_scale;
+            continue;
+        }
+        int gw = 0, gh = 0, gdx = 0, gdy = 0, gadv = 0;
+        const uint8_t *rows = td_font_glyph(cp, &gw, &gh, &gdx, &gdy, &gadv);
+        if (!rows) { x += 24 * cn_scale; continue; }
+        int bytes = (gw + 7) / 8;
+        for (int row = 0; row < gh; row++)
+            for (int byte = 0; byte < bytes; byte++) {
+                uint8_t bits = rows[row * bytes + byte];
+                for (int col = 0; col < 8; col++) {
+                    int px_x = byte * 8 + col;
+                    if (px_x >= gw) break;
+                    if (bits & (1u << (7 - col))) {
+                        SDL_Rect px = { x + (gdx + px_x) * cn_scale, y + (gdy + row) * cn_scale,
+                                        cn_scale, cn_scale };
+                        SDL_RenderFillRect(ui->ren, &px);
+                    }
+                }
+            }
+        x += gadv * cn_scale;
+    }
+    return x;
+}
+
+static int mixed_width(const char *s, int ascii_scale, int cn_scale) {
+    int w = 0;
+    for (const char *p = s; p && *p;) {
+        uint32_t cp = 0;
+        p = utf8_next(p, &cp);
+        if (cp < 0x80) w += 6 * ascii_scale;
+        else {
+            int gw = 0, gh = 0, gdx = 0, gdy = 0, gadv = 0;
+            w += (td_font_glyph(cp, &gw, &gh, &gdx, &gdy, &gadv) ? gadv : 24) * cn_scale;
+        }
+    }
+    return w;
+}
+
+static void draw_centered_mixed(td_ui *ui, int y, const char *s,
+                                int ascii_scale, int cn_scale, uint8_t r, uint8_t g, uint8_t b) {
+    if (!s || !s[0]) return;
+    int w = mixed_width(s, ascii_scale, cn_scale);
+    draw_text_mixed(ui, (SCR_W - w) / 2, y, s, ascii_scale, cn_scale, r, g, b);
+}
+
 static void draw_centered(td_ui *ui, int y, const char *s, int scale, uint8_t r, uint8_t g, uint8_t b) {
     draw_text(ui, (SCR_W - text_width(s, scale)) / 2, y, s, scale, r, g, b);
 }
@@ -129,13 +209,13 @@ static void copy_upper(char *dst, size_t cap, const char *src) {
 
 static const char *state_word(td_ui_state st) {
     switch (st) {
-    case TD_UI_SEARCHING:  return "SEARCHING";
-    case TD_UI_PAIRING:    return "PAIRING";
-    case TD_UI_CONNECTED:  return "CONNECTED";
-    case TD_UI_REFUSED:    return "REFUSED";
+    case TD_UI_SEARCHING:  return "正在搜索电脑";
+    case TD_UI_PAIRING:    return "正在配对";
+    case TD_UI_CONNECTED:  return "已连接";
+    case TD_UI_REFUSED:    return "连接被拒绝";
     case TD_UI_NEED_CODE:  return "";
     case TD_UI_DISCONNECTED:
-    default:               return "OFFLINE";
+    default:               return "已断开";
     }
 }
 
@@ -220,17 +300,17 @@ void td_ui_render(td_ui *ui) {
             one[0] = ui->code[i];
             draw_text(ui, x + i * (cw + gap), y, one, scale, 235, 235, 235);
         }
-        if (ui->hint[0]) draw_centered(ui, y + ch + 48, ui->hint, 3, 150, 150, 150);
+        if (ui->hint[0]) draw_centered_mixed(ui, y + ch + 44, ui->hint, 3, 2, 170, 170, 170);
     } else {
         const char *word = state_word(ui->state);
-        draw_centered(ui, (SCR_H - 7 * 6) / 2 - 30, word, 6, 235, 235, 235);
-        if (ui->detail[0]) draw_centered(ui, (SCR_H - 7 * 5) / 2 + 70, ui->detail, 4, 190, 190, 190);
+        draw_centered_mixed(ui, (SCR_H - 24 * 3) / 2 - 30, word, 6, 3, 235, 235, 235);
+        if (ui->detail[0]) draw_centered_mixed(ui, (SCR_H - 24 * 2) / 2 + 70, ui->detail, 4, 2, 190, 190, 190);
     }
 
     /* 底部信息：对端名字 + 指纹前缀 + 提示 */
     if (ui->peer[0]) {
         int y = SCR_H - 24 - 7 * 3;
-        if (ui->hint[0] && ui->state != TD_UI_NEED_CODE) y -= 7 * 3 + 18;
+        if (ui->hint[0] && ui->state != TD_UI_NEED_CODE) y -= 24 * 2 + 18;
         draw_centered(ui, y, ui->peer, 3, 200, 200, 200);
         if (ui->fp[0]) {
             char fp16[17];
@@ -239,7 +319,7 @@ void td_ui_render(td_ui *ui) {
             draw_centered(ui, y + 30, fp16, 3, 120, 120, 120);
         }
         if (ui->hint[0] && ui->state != TD_UI_NEED_CODE)
-            draw_centered(ui, y - 7 * 3 - 18, ui->hint, 3, 150, 150, 150);
+            draw_centered_mixed(ui, y - 24 * 2 - 18, ui->hint, 3, 2, 150, 150, 150);
     }
 
     SDL_RenderPresent(ui->ren);

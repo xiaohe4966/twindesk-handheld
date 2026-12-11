@@ -6,3 +6,5 @@ test/test_keys
 deploy/tdh
 node_modules/
 tools/it_client
+.preview/
+__pycache__/

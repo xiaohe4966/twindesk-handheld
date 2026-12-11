@@ -12,7 +12,7 @@ docker run --rm --platform linux/arm64 -v "$PWD":/src -w /src jooanview-base:arm
   gcc -std=gnu11 -O2 -Wall -Wextra \
       -o /src/deploy/tdh \
       src/td_main.c src/td_proto.c src/td_json.c src/td_crypto.c \
-      src/td_ws.c src/td_input.c src/td_ui.c src/td_keys.c \
+      src/td_ws.c src/td_input.c src/td_ui.c src/td_keys.c src/td_font.c \
       -lSDL2 -lm \
       -Wl,-Bstatic -lssl -lcrypto -Wl,-Bdynamic -lpthread -ldl
 '
