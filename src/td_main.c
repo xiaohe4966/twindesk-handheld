@@ -51,6 +51,13 @@
 #define REMOTE_RETRY_MAX 10
 #define RX_TIMEOUT_MS  12000   /* 电脑超过这么久没消息就重连（电脑端 8 秒就断） */
 #define HTTP_PORT      8081
+#define MAX_PICKS      8       /* 最多记住/列出几台电脑 */
+
+/* 长按手势：按下后按住 HOLD_MS 触发动作。 */
+#define HOLD_NONE 0
+#define HOLD_EXIT 1   /* START 长按：退出程序回 ES 菜单 */
+#define HOLD_PICK 2   /* SELECT 长按：切换目标电脑 */
+#define HOLD_MODE 3   /* MODE 长按：退出程序回 ES 菜单 */
 
 typedef struct {
     char device_id[33];
@@ -63,9 +70,22 @@ typedef struct {
     char peer_name[64];
 } config;
 
+/* 一台电脑（发现到的 beacon，或已配对过的记录）。 */
+typedef struct {
+    char name[64];
+    char ip[64];
+    int  port;
+    char fp[65];
+    char token[65];
+    char peer_id[65];
+    int  paired;    /* 已经配对过（有 token），可以免配对直接登录 */
+    int  online;    /* 刚才收到过它的 beacon */
+} app_target;
+
 typedef struct {
     config cfg;
     char cfg_path[256];
+    char peers_path[256];
     char input_path[128];
     char bl_path[128];
 
@@ -87,9 +107,18 @@ typedef struct {
     int remote_enable_sent; /* 本会话已请求电脑打开遥控开关 */
     int remote_retry;        /* remote.hello 重试次数 */
     long next_remote_retry_ms;
-    int quit_hold;           /* MODE 正按住 */
-    long quit_hold_ms;
+    int hold_kind;          /* 当前按住的长按手势 */
+    long hold_start_ms;
+    int hold_fired;         /* 长按已触发，松开时不要再做短按动作 */
     int quit_requested;
+
+    /* 目标电脑列表：known = 已配对过的（存在 peers.txt），picks = 当前选单 */
+    app_target known[MAX_PICKS];
+    int nknown;
+    app_target picks[MAX_PICKS];
+    int npicks;
+    int pick_mode;
+    int pick_index;
 
     double acc_x, acc_y;
     long next_ping_ms, next_probe_ms, next_connect_ms;
@@ -140,6 +169,75 @@ typedef struct {
 static app_snapshot g_snap;
 static pthread_mutex_t g_snap_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* 一根参与指针计算的轴：归一化后的值 + 归一化用的中心/半量程。 */
+typedef struct {
+    td_axis_info ax;
+    double v;       /* -1..1（增量轴是像素） */
+    double center;  /* 归一化中心 */
+    double half;    /* 归一化半量程 */
+    int is_rel;
+} stick_axis;
+
+#define MAX_STICK_AXES 8
+
+/* 摇杆选源与归一化。主循环和 /state 输出共用同一份计算，
+   保证状态里看到的方向和实际发给电脑的移动一致。
+   consume=0 时不取走增量累计量（状态输出用，避免把主循环的数据吃掉）。 */
+static int stick_axes(app *a, stick_axis *out, int max, int consume) {
+    td_axis_info axes[64];
+    int n = td_input_axes(a->in, axes, 64);
+    int nu = 0;
+    for (int i = 0; i < n && nu < max; i++) {
+        int is_x = axes[i].code == ABS_X || axes[i].code == ABS_RX;
+        int is_y = axes[i].code == ABS_Y || axes[i].code == ABS_RY;
+        if (!is_x && !is_y) continue;
+        /* 同一个 (设备, code) 同时有 EV_ABS 与 EV_REL 两路数据时，
+           只保留事件多的那一路。 */
+        int best = i;
+        for (int j = 0; j < n; j++)
+            if (axes[j].dev == axes[i].dev && axes[j].code == axes[i].code &&
+                axes[j].events > axes[best].events)
+                best = j;
+        int dup = 0;
+        for (int k = 0; k < nu; k++)
+            if (out[k].ax.dev == axes[best].dev && out[k].ax.code == axes[best].code) dup = 1;
+        if (dup) continue;
+        out[nu].ax = axes[best];
+        out[nu].v = 0;
+        out[nu].center = 0;
+        out[nu].half = 0;
+        out[nu].is_rel = 0;
+        nu++;
+    }
+
+    int have_abs = 0;
+    for (int i = 0; i < nu; i++)
+        if (out[i].ax.mode == TD_AXIS_ABS && out[i].ax.seen) have_abs = 1;
+
+    for (int i = 0; i < nu; i++) {
+        td_axis_info *ax = &out[i].ax;
+        if (ax->mode == TD_AXIS_ABS) {
+            if (!ax->seen) continue;          /* 没收到过事件的轴不动指针 */
+            double center = 0, half = 0;
+            int has_cap = ax->has_abs_cap ? 1 : (ax->cap_max > ax->cap_min ? 1 : 0);
+            int cmin = ax->has_abs_cap ? ax->abs_min : ax->cap_min;
+            int cmax = ax->has_abs_cap ? ax->abs_max : ax->cap_max;
+            td_axis_center(cmin, cmax, ax->obs_min, ax->obs_max, has_cap, &center, &half);
+            if (half < POINTER_MIN_HALF) half = POINTER_MIN_HALF;
+            out[i].center = center;
+            out[i].half = half;
+            out[i].v = td_axis_norm((double)ax->value, center, half, DEADZONE_FRAC);
+        } else if (ax->mode == TD_AXIS_REL) {
+            long long d = ax->delta;
+            if (consume) d = td_input_take_delta(a->in, ax->dev, ax->code, ax->rel);
+            out[i].is_rel = 1;
+            if (have_abs || !d) continue;      /* 绝对位置优先；用不上也把累计量取走 */
+            out[i].v = (double)d * POINTER_REL_GAIN;
+        }
+    }
+    return nu;
+}
+
 static void snapshot_update(app *a) {
     pthread_mutex_lock(&g_snap_lock);
     g_snap.ready = a->ready;
@@ -151,21 +249,23 @@ static void snapshot_update(app *a) {
     copy_str(g_snap.peer_ip, sizeof g_snap.peer_ip, a->cfg.peer_ip);
     copy_str(g_snap.why, sizeof g_snap.why, a->remote_why);
 
-    /* 摇杆轴的实时状态：哪个设备、哪个轴、当前值、工作方式。 */
+    /* 摇杆轴的实时状态：只列参与指针计算的那几根轴，带上归一化后的值，
+       这样"推向右时 v 是正还是负"一眼就能看出来。 */
     if (a->in) {
-        td_axis_info axes[64];
-        int n = td_input_axes(a->in, axes, 64);
+        stick_axis st[MAX_STICK_AXES];
+        int ns = stick_axes(a, st, MAX_STICK_AXES, 0);
         size_t used = 0;
         g_snap.axes[0] = '\0';
-        for (int i = 0; i < n; i++) {
-            const char *m = axes[i].mode == TD_AXIS_ABS ? "ABS" :
-                            axes[i].mode == TD_AXIS_REL ? "REL" : "--";
+        for (int i = 0; i < ns; i++) {
+            const char *m = st[i].ax.mode == TD_AXIS_ABS ? "ABS" :
+                            st[i].ax.mode == TD_AXIS_REL ? "REL" : "--";
             int w = snprintf(g_snap.axes + used, sizeof g_snap.axes - used,
-                             "%s%s:%s0x%02x %s v=%d rest=%d n=%ld 观测 %d..%d 声明 %d..%d",
-                             used ? " | " : "", td_input_dev_name(a->in, axes[i].dev),
-                             axes[i].rel ? "REL:" : "ABS:", axes[i].code, m, axes[i].value,
-                             axes[i].rest, axes[i].events, axes[i].obs_min, axes[i].obs_max,
-                             axes[i].cap_min, axes[i].cap_max);
+                             "%s%s:%s0x%02x %s v=%.2f c=%.1f h=%.1f raw=%d n=%ld 观测 %d..%d 声明 %d..%d",
+                             used ? " | " : "", td_input_dev_name(a->in, st[i].ax.dev),
+                             st[i].ax.rel ? "REL:" : "ABS:", st[i].ax.code, m, st[i].v,
+                             st[i].center, st[i].half, st[i].ax.value, st[i].ax.events,
+                             st[i].ax.obs_min, st[i].ax.obs_max,
+                             st[i].ax.cap_min, st[i].ax.cap_max);
             if (w < 0 || (size_t)w >= sizeof g_snap.axes - used) break;
             used += (size_t)w;
         }
@@ -258,6 +358,106 @@ static void save_config(app *a) {
     free(text);
 }
 
+/* ---------------- 已配对电脑清单（peers.txt） ----------------
+ * config.json 只记"上次连的那台"，多台电脑要来回切就得再存一份清单：
+ * 一行一台  ip|port|fp|token|peer_id|name 。 */
+
+static void peers_path_of(const app *a, char *out, size_t cap) {
+    char tmp[200];
+    copy_str(tmp, sizeof tmp, a->cfg_path);
+    char *slash = strrchr(tmp, '/');
+    if (slash) *slash = '\0';
+    else copy_str(tmp, sizeof tmp, ".");
+    snprintf(out, cap, "%s/peers.txt", tmp);
+}
+
+static void known_upsert(app *a, const char *ip, int port, const char *fp,
+                         const char *token, const char *peer_id, const char *name) {
+    if (!ip || !ip[0] || !token || !token[0]) return;
+    for (int i = 0; i < a->nknown; i++) {
+        if (strcmp(a->known[i].ip, ip) != 0) continue;
+        a->known[i].port = port;
+        copy_str(a->known[i].fp, sizeof a->known[i].fp, fp);
+        copy_str(a->known[i].token, sizeof a->known[i].token, token);
+        copy_str(a->known[i].peer_id, sizeof a->known[i].peer_id, peer_id);
+        if (name && name[0]) copy_str(a->known[i].name, sizeof a->known[i].name, name);
+        a->known[i].paired = 1;
+        return;
+    }
+    if (a->nknown >= MAX_PICKS) return;
+    app_target *t = &a->known[a->nknown++];
+    memset(t, 0, sizeof *t);
+    copy_str(t->ip, sizeof t->ip, ip);
+    t->port = port;
+    copy_str(t->fp, sizeof t->fp, fp);
+    copy_str(t->token, sizeof t->token, token);
+    copy_str(t->peer_id, sizeof t->peer_id, peer_id);
+    copy_str(t->name, sizeof t->name, name && name[0] ? name : "电脑");
+    t->paired = 1;
+}
+
+static void peers_load(app *a) {
+    a->nknown = 0;
+    FILE *f = fopen(a->peers_path, "rb");
+    if (!f) return;
+    char line[512];
+    while (a->nknown < MAX_PICKS && fgets(line, sizeof line, f)) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (!line[0] || line[0] == '#') continue;
+        char *fields[6] = { 0 };
+        int nf = 0;
+        char *p = line;
+        while (nf < 6) {
+            fields[nf++] = p;
+            char *bar = strchr(p, '|');
+            if (!bar) break;
+            *bar = '\0';
+            p = bar + 1;
+        }
+        if (nf < 5 || !fields[0][0] || !fields[3][0]) continue;
+        app_target *t = &a->known[a->nknown];
+        memset(t, 0, sizeof *t);
+        copy_str(t->ip, sizeof t->ip, fields[0]);
+        t->port = atoi(fields[1]);
+        copy_str(t->fp, sizeof t->fp, fields[2]);
+        copy_str(t->token, sizeof t->token, fields[3]);
+        copy_str(t->peer_id, sizeof t->peer_id, fields[4]);
+        if (nf >= 6) copy_str(t->name, sizeof t->name, fields[5]);
+        t->paired = 1;
+        a->nknown++;
+    }
+    fclose(f);
+}
+
+static void peers_save(app *a) {
+    known_upsert(a, a->cfg.peer_ip, a->cfg.peer_port, a->cfg.peer_fp,
+                 a->cfg.token, a->cfg.peer_id, a->cfg.peer_name);
+    char tmp[320];
+    snprintf(tmp, sizeof tmp, "%s.tmp", a->peers_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    for (int i = 0; i < a->nknown; i++) {
+        app_target *t = &a->known[i];
+        if (!t->token[0]) continue;      /* token 作废的机器不算"已配对" */
+        char name[64];
+        copy_str(name, sizeof name, t->name);
+        for (char *q = name; *q; q++) if (*q == '|') *q = ' ';
+        fprintf(f, "%s|%d|%s|%s|%s|%s\n", t->ip, t->port, t->fp, t->token,
+                t->peer_id, name);
+    }
+    fclose(f);
+    chmod(tmp, 0600);        /* 存 token，仅本人可读 */
+    rename(tmp, a->peers_path);
+}
+
+/* 电脑说 token 失效：把这台机器的 token 从清单里划掉，下次重新配对。 */
+static void known_forget_token(app *a, const char *ip) {
+    if (!ip || !ip[0]) return;
+    for (int i = 0; i < a->nknown; i++)
+        if (strcmp(a->known[i].ip, ip) == 0) a->known[i].token[0] = '\0';
+}
+
 /* ---------------- 发送与断线 ---------------- */
 
 static void schedule_reconnect(app *a) {
@@ -340,6 +540,7 @@ static void on_proto(void *ud, const char *type, const char *text) {
         copy_str(a->cfg.peer_id, sizeof a->cfg.peer_id, td_proto_peer_id(a->proto));
         copy_str(a->cfg.peer_name, sizeof a->cfg.peer_name, td_proto_peer_name(a->proto));
         save_config(a);
+        peers_save(a);          /* 记进已配对清单，之后可以随时切回来 */
         a->persisted = 1;
         a->disco_on = 0;
         td_proto_discover_stop(a->proto);
@@ -453,6 +654,13 @@ static void do_reconnect(app *a) {
     a->next_connect_ms = 0;
 }
 
+/* 选择目标电脑（定义在"连接与发现"一节）。 */
+static void pick_refresh(app *a);
+static void pick_add(app *a, const char *ip, int port, const char *fp, const char *name);
+static void enter_pick_mode(app *a);
+static void pick_confirm(app *a);
+static void cancel_pick(app *a);
+
 static void key_action(app *a, const td_key_binding *b, int down) {
     if (g_debug)
         td_log_printf("[act] 0x%03x -> %s%s", b->evdev_code,
@@ -497,6 +705,18 @@ static void key_action(app *a, const td_key_binding *b, int down) {
     case TD_ACT_POINTER_LEFT:
     case TD_ACT_POINTER_RIGHT: {
         if (!down) { set_held(a, b->evdev_code, 0); return; }
+        if (a->pick_mode) {
+            /* 选择目标电脑：上下键切换候选。 */
+            if (b->action == TD_ACT_POINTER_UP) a->pick_index--;
+            else if (b->action == TD_ACT_POINTER_DOWN) a->pick_index++;
+            if (a->npicks > 0) {
+                if (a->pick_index < 0) a->pick_index = a->npicks - 1;
+                if (a->pick_index >= a->npicks) a->pick_index = 0;
+            }
+            if (a->pick_index < 0) a->pick_index = 0;
+            pick_refresh(a);
+            return;
+        }
         if (a->ready && a->remote_allowed) {
             int dx = b->action == TD_ACT_POINTER_LEFT ? -DPAD_STEP : b->action == TD_ACT_POINTER_RIGHT ? DPAD_STEP : 0;
             int dy = b->action == TD_ACT_POINTER_UP ? -DPAD_STEP : b->action == TD_ACT_POINTER_DOWN ? DPAD_STEP : 0;
@@ -511,13 +731,42 @@ static void key_action(app *a, const td_key_binding *b, int down) {
     case TD_ACT_BRIGHT_DOWN:
         if (down) backlight_apply(a, -1);
         break;
-    case TD_ACT_CONFIRM:
-        if (!down) return;
-        if (td_proto_state(a->proto) == TD_ST_NEED_CODE) confirm_pair(a);
-        else if (a->ready && !a->remote_allowed) {
-            /* 被拒绝时按 START 再请求一次电脑打开遥控开关。 */
-            a->remote_enable_sent = 0;
-            request_remote_enable(a);
+    case TD_ACT_START:
+        /* START：短按确认配对/重试开遥控，长按 2 秒退出程序。 */
+        if (down) {
+            if (a->pick_mode) { pick_confirm(a); break; }
+            a->hold_kind = HOLD_EXIT;
+            a->hold_start_ms = now_ms();
+            a->hold_fired = 0;
+            td_ui_set_hint(a->ui, "长按 2 秒退出程序");
+        } else {
+            if (a->hold_kind != HOLD_EXIT) break;   /* 没按过（按键被别的分支吃掉了） */
+            a->hold_kind = HOLD_NONE;
+            if (a->hold_fired) break;              /* 长按已经退出程序了 */
+            if (a->ready && !a->remote_allowed) {
+                /* 被拒绝时按 START 再请求一次电脑打开遥控开关。 */
+                a->remote_enable_sent = 0;
+                request_remote_enable(a);
+            }
+        }
+        break;
+    case TD_ACT_SELECT:
+        /* SELECT：短按发 Tab，长按 2 秒切换目标电脑。 */
+        if (down) {
+            if (a->pick_mode) break;              /* 选择模式下 SELECT 什么都不做 */
+            a->hold_kind = HOLD_PICK;
+            a->hold_start_ms = now_ms();
+            a->hold_fired = 0;
+            td_ui_set_hint(a->ui, "长按 2 秒切换电脑");
+        } else {
+            if (a->hold_kind != HOLD_PICK) break;
+            a->hold_kind = HOLD_NONE;
+            if (a->hold_fired) break;             /* 长按已经进选单了 */
+            if (a->pick_mode) break;              /* 选择模式下不发 Tab */
+            /* 短按：抬起时才发 Tab，避免长按切换电脑时顺手按出一个 Tab */
+            send_key(a, b->code, 1);
+            send_key(a, b->code, 0);
+            td_ui_set_hint(a->ui, b->code);
         }
         break;
     case TD_ACT_RECONNECT:
@@ -525,14 +774,18 @@ static void key_action(app *a, const td_key_binding *b, int down) {
         do_reconnect(a);
         break;
     case TD_ACT_QUIT:
-        /* MODE：短按重连，按住 2 秒退出程序回 ES 菜单。 */
+        /* MODE：短按重连（选单里是取消），按住 2 秒退出程序回 ES 菜单。 */
         if (down) {
-            a->quit_hold = 1;
-            a->quit_hold_ms = now_ms();
+            a->hold_kind = HOLD_MODE;
+            a->hold_start_ms = now_ms();
+            a->hold_fired = 0;
             td_ui_set_hint(a->ui, "按住 2 秒退出程序");
         } else {
-            a->quit_hold = 0;
-            if (!a->quit_requested) do_reconnect(a);
+            if (a->hold_kind != HOLD_MODE) break;
+            a->hold_kind = HOLD_NONE;
+            if (a->hold_fired) break;             /* 长按已经退出程序了 */
+            if (a->pick_mode) { cancel_pick(a); break; }
+            do_reconnect(a);
         }
         break;
     case TD_ACT_NONE:
@@ -658,8 +911,123 @@ static void connect_peer(app *a, const char *ip, int port, const char *fp) {
     }
 }
 
+/* ---------------- 选择目标电脑 ---------------- */
+
+/* 把选单画到屏幕上：已配对过的电脑即使现在没广播也留着（标"未上线"）。 */
+static void pick_refresh(app *a) {
+    if (!a->pick_mode) return;
+    const char *items[MAX_PICKS];
+    char line[MAX_PICKS][96];
+    for (int i = 0; i < a->npicks; i++) {
+        app_target *t = &a->picks[i];
+        char nm[20];
+        copy_str(nm, sizeof nm, t->name[0] ? t->name : "电脑");
+        snprintf(line[i], sizeof line[i], "%s  %s%s", nm, t->ip,
+                 t->online ? "" : "  未上线");
+        items[i] = line[i];
+    }
+    td_ui_set_list(a->ui, items, a->npicks, a->pick_index);
+    td_ui_set_state(a->ui, TD_UI_PICK, a->npicks ? "上下选择，START 确认" : "正在搜索电脑");
+    td_ui_set_hint(a->ui, "MODE 取消");
+}
+
+/* 收到一台电脑的 beacon：已经在单子里就更新，不在就加进去。 */
+static void pick_add(app *a, const char *ip, int port, const char *fp, const char *name) {
+    if (!ip || !ip[0]) return;
+    for (int i = 0; i < a->npicks; i++) {
+        if (strcmp(a->picks[i].ip, ip) != 0) continue;
+        if (name && name[0]) copy_str(a->picks[i].name, sizeof a->picks[i].name, name);
+        if (fp && fp[0]) copy_str(a->picks[i].fp, sizeof a->picks[i].fp, fp);
+        a->picks[i].port = port;
+        a->picks[i].online = 1;
+        pick_refresh(a);
+        return;
+    }
+    if (a->npicks >= MAX_PICKS) return;
+    app_target *t = &a->picks[a->npicks++];
+    memset(t, 0, sizeof *t);
+    copy_str(t->ip, sizeof t->ip, ip);
+    t->port = port;
+    copy_str(t->fp, sizeof t->fp, fp);
+    copy_str(t->name, sizeof t->name, name && name[0] ? name : "电脑");
+    t->online = 1;
+    for (int i = 0; i < a->nknown; i++) {
+        if (strcmp(a->known[i].ip, ip) != 0) continue;
+        copy_str(t->token, sizeof t->token, a->known[i].token);
+        copy_str(t->peer_id, sizeof t->peer_id, a->known[i].peer_id);
+        if (!t->name[0] || !strcmp(t->name, "电脑"))
+            copy_str(t->name, sizeof t->name, a->known[i].name);
+        t->paired = 1;
+        break;
+    }
+    pick_refresh(a);
+}
+
+/* 长按 SELECT：进入选单模式，先断开当前连接。 */
+static void enter_pick_mode(app *a) {
+    if (a->pick_mode) return;
+    if (a->ws) { td_ws_close(a->ws); a->ws = NULL; }
+    a->ready = 0;
+    a->remote_allowed = 0;
+    a->hello_sent = a->remote_hello_sent = a->reveal_sent = a->confirm_sent = 0;
+    a->remote_enable_sent = a->remote_retry = 0;
+    a->nheld = 0;
+    a->backoff_ms = 0;
+    a->next_connect_ms = 0;
+    a->pick_mode = 1;
+    a->npicks = 0;
+    a->pick_index = 0;
+    for (int i = 0; i < a->nknown && a->npicks < MAX_PICKS; i++) {
+        a->picks[a->npicks] = a->known[i];
+        a->picks[a->npicks].online = 0;
+        a->npicks++;
+    }
+    td_log_printf("[pick] 进入选择目标电脑，已知 %d 台", a->npicks);
+    start_discovery(a);
+    pick_refresh(a);
+}
+
+/* 选单里选中一台：切过去（已配对过的直接登录，新的走配对）。 */
+static void pick_confirm(app *a) {
+    if (!a->pick_mode) return;
+    if (a->npicks <= 0) {
+        td_ui_set_hint(a->ui, "没有找到电脑");
+        return;
+    }
+    app_target *t = &a->picks[a->pick_index];
+    if (!t->ip[0]) return;
+    copy_str(a->cfg.peer_ip, sizeof a->cfg.peer_ip, t->ip);
+    a->cfg.peer_port = t->port > 0 ? t->port : TD_PROTO_PORT;
+    copy_str(a->cfg.peer_fp, sizeof a->cfg.peer_fp, t->fp);
+    copy_str(a->cfg.token, sizeof a->cfg.token, t->token);
+    copy_str(a->cfg.peer_id, sizeof a->cfg.peer_id, t->peer_id);
+    if (t->name[0]) copy_str(a->cfg.peer_name, sizeof a->cfg.peer_name, t->name);
+    a->pick_mode = 0;
+    a->npicks = 0;
+    td_log_printf("[pick] 切换目标电脑 %s %s:%d", a->cfg.peer_name,
+                  a->cfg.peer_ip, a->cfg.peer_port);
+    connect_peer(a, a->cfg.peer_ip, a->cfg.peer_port, a->cfg.peer_fp);
+}
+
+/* 取消选择：回到原来那台电脑。 */
+static void cancel_pick(app *a) {
+    if (!a->pick_mode) return;
+    a->pick_mode = 0;
+    a->npicks = 0;
+    td_log_printf("[pick] 取消切换");
+    if (a->cfg.peer_ip[0]) {
+        a->backoff_ms = 0;
+        a->next_connect_ms = 0;
+        do_reconnect(a);
+    } else {
+        td_ui_set_state(a->ui, TD_UI_SEARCHING, "正在搜索电脑");
+    }
+}
+
 static void discovery_tick(app *a, long now) {
-    if (a->ws || a->cfg.peer_ip[0]) return;   /* 配了固定目标就不再广播发现 */
+    if (a->ws) return;
+    /* 配了固定目标就不再广播发现；但选单模式下要继续搜，才能列出别的电脑。 */
+    if (!a->pick_mode && a->cfg.peer_ip[0]) return;
     if (!a->disco_on) start_discovery(a);
     if (now >= a->next_probe_ms) {
         td_proto_discover_probe(a->proto);
@@ -668,11 +1036,16 @@ static void discovery_tick(app *a, long now) {
     char buf[2048];
     while (td_proto_discover_next(a->proto, buf, sizeof buf)) {
         td_json *j = td_json_parse(buf, strlen(buf));
-        const char *name = j ? td_json_get_str(j, "name", "MAC") : "MAC";
+        const char *name = j ? td_json_get_str(j, "name", "") : "";
         char peer[64];
         copy_str(peer, sizeof peer, name);
         td_json_free(j);
-        td_ui_set_peer(a->ui, peer, td_proto_peer_fp(a->proto));
+        if (a->pick_mode) {
+            pick_add(a, td_proto_peer_ip(a->proto), td_proto_peer_port(a->proto),
+                     td_proto_peer_fp(a->proto), peer);
+            continue;
+        }
+        td_ui_set_peer(a->ui, peer[0] ? peer : "MAC", td_proto_peer_fp(a->proto));
         td_ui_set_state(a->ui, TD_UI_PAIRING, "已找到电脑");
         connect_peer(a, td_proto_peer_ip(a->proto), td_proto_peer_port(a->proto),
                      td_proto_peer_fp(a->proto));
@@ -742,68 +1115,23 @@ static void session_tick(app *a, long now) {
     }
 
     if (a->ready && a->remote_allowed) {
-        /* 摇杆选源：
-           - 同一个 (设备, code) 可能同时有 EV_ABS 与 EV_REL 两路数据（两套码值
-             都是 0x00/0x01 这套数字），只保留事件多的那一路；
-           - 有能用的绝对位置轴就用绝对位置（按中心/半量程归一化），
-             否则退回增量轴（每次上报的就是位移量）。 */
-        td_axis_info axes[64];
-        int n = td_input_axes(a->in, axes, 64);
-        td_axis_info use[64];
-        int nu = 0;
-        for (int i = 0; i < n; i++) {
-            int best = i;
-            for (int j = 0; j < n; j++)
-                if (axes[j].dev == axes[i].dev && axes[j].code == axes[i].code &&
-                    axes[j].events > axes[best].events)
-                    best = j;
-            int dup = 0;
-            for (int k = 0; k < nu; k++)
-                if (use[k].dev == axes[best].dev && use[k].code == axes[best].code) { dup = 1; break; }
-            if (dup) continue;
-            use[nu++] = axes[best];
-        }
-
-        int have_abs = 0;
-        for (int i = 0; i < nu; i++)
-            if (use[i].mode == TD_AXIS_ABS && use[i].seen) have_abs = 1;
-
+        /* 摇杆：绝对位置轴优先，没有才退回增量轴。
+           X/RX 管左右，Y/RY 管上下。掌机上报的 ABS_Y 与鼠标 Y 同向
+           （往上推数值变小），电脑端 dy>0 是光标往下，所以直接用原值：
+           往上推 → dy 为负 → 光标往上。 */
         double nx = 0, ny = 0;   /* 绝对位置：-1..1 */
         double rx = 0, ry = 0;   /* 增量：像素 */
-        for (int i = 0; i < nu; i++) {
-            td_axis_info *ax = &use[i];
-            int is_x = ax->code == ABS_X || ax->code == ABS_RX;
-            int is_y = ax->code == ABS_Y || ax->code == ABS_RY;
-            if (!is_x && !is_y) continue;
-            double v = 0;
-            int is_rel = 0;
-            if (ax->mode == TD_AXIS_ABS) {
-                if (!ax->seen) continue;      /* 没收到过事件的轴不动指针 */
-                double center = 0, half = 0;
-                int has_cap = ax->has_abs_cap ? 1 : (ax->cap_max > ax->cap_min ? 1 : 0);
-                int cmin = ax->has_abs_cap ? ax->abs_min : ax->cap_min;
-                int cmax = ax->has_abs_cap ? ax->abs_max : ax->cap_max;
-                td_axis_center(cmin, cmax, ax->obs_min, ax->obs_max, has_cap, &center, &half);
-                if (half < POINTER_MIN_HALF) half = POINTER_MIN_HALF;
-                v = td_axis_norm((double)ax->value, center, half, DEADZONE_FRAC);
-            } else if (ax->mode == TD_AXIS_REL) {
-                /* 先取走累计位移：用不上也取走，免得它一直涨。 */
-                long long d = td_input_take_delta(a->in, ax->dev, ax->code, ax->rel);
-                if (have_abs) continue;       /* 同一根杆子有两路数据，只用绝对位置那路 */
-                if (!d) continue;
-                v = (double)d * POINTER_REL_GAIN;
-                is_rel = 1;
-            } else {
-                continue;
-            }
+        stick_axis st[MAX_STICK_AXES];
+        int ns = stick_axes(a, st, MAX_STICK_AXES, 1);
+        for (int i = 0; i < ns; i++) {
+            double v = st[i].v;
             if (v > 8) v = 8;
             if (v < -8) v = -8;
+            int is_x = st[i].ax.code == ABS_X || st[i].ax.code == ABS_RX;
             if (is_x) {
-                if (is_rel) rx += v; else nx += v;
+                if (st[i].is_rel) rx += v; else nx += v;
             } else {
-                /* 绝对位置轴按摇杆惯例（向上为正）取反；
-                   增量轴按鼠标惯例（向下为正）原样用。 */
-                if (is_rel) ry += v; else ny -= v;
+                if (st[i].is_rel) ry += v; else ny += v;
             }
         }
         a->acc_x += nx * POINTER_SPEED + rx;
@@ -813,6 +1141,7 @@ static void session_tick(app *a, long now) {
             a->acc_x -= dx;
             a->acc_y -= dy;
             send_json(a, td_proto_msg_move(dx, dy));
+            td_log_file_printf("[mm] dx=%d dy=%d", dx, dy);
         }
     }
 }
@@ -830,6 +1159,13 @@ int main(void) {
     copy_str(a.bl_path, sizeof a.bl_path, bl ? bl : DEFAULT_BACKLIGHT);
 
     load_config(&a);
+    peers_path_of(&a, a.peers_path, sizeof a.peers_path);
+    peers_load(&a);
+    /* 上次连的那台也进清单，切换时才知道有它可选。 */
+    if (a.cfg.token[0])
+        known_upsert(&a, a.cfg.peer_ip, a.cfg.peer_port, a.cfg.peer_fp,
+                     a.cfg.token, a.cfg.peer_id, a.cfg.peer_name);
+    peers_save(&a);
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -883,7 +1219,7 @@ int main(void) {
         }
         if (a.in) td_input_poll(a.in);
         discovery_tick(&a, now);
-        if (!a.ws && now >= a.next_connect_ms && a.cfg.peer_ip[0])
+        if (!a.ws && !a.pick_mode && now >= a.next_connect_ms && a.cfg.peer_ip[0])
             connect_peer(&a, a.cfg.peer_ip, a.cfg.peer_port, a.cfg.peer_fp);
         if (a.ws) session_tick(&a, now);
 
@@ -891,17 +1227,23 @@ int main(void) {
             a.drop_token = 0;
             a.cfg.token[0] = a.cfg.peer_id[0] = '\0';
             save_config(&a);
+            known_forget_token(&a, a.cfg.peer_ip);
+            peers_save(&a);
             drop_ws(&a, "PAIRING EXPIRED - RE-PAIR");
             td_ui_set_state(a.ui, TD_UI_SEARCHING, "正在搜索电脑");
         }
 
-        if (a.quit_hold && !a.quit_requested) {
-            long left = QUIT_HOLD_MS - (now - a.quit_hold_ms);
+        if (a.hold_kind != HOLD_NONE && !a.hold_fired) {
+            long left = QUIT_HOLD_MS - (now - a.hold_start_ms);
             if (left <= 0) {
-                a.quit_requested = 1;
+                a.hold_fired = 1;
+                if (a.hold_kind == HOLD_PICK) enter_pick_mode(&a);
+                else a.quit_requested = 1;
             } else {
                 char hint[64];
-                snprintf(hint, sizeof hint, "长按退出 %d", (int)((left + 999) / 1000));
+                snprintf(hint, sizeof hint, "长按%s %d",
+                         a.hold_kind == HOLD_PICK ? "换电脑" : "退出",
+                         (int)((left + 999) / 1000));
                 td_ui_set_hint(a.ui, hint);
             }
         }

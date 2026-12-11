@@ -13,7 +13,8 @@ typedef enum {
     TD_ACT_POINTER_DOWN,
     TD_ACT_POINTER_LEFT,
     TD_ACT_POINTER_RIGHT,
-    TD_ACT_CONFIRM,
+    TD_ACT_START,       /* START：短按确认，长按 2 秒退出程序 */
+    TD_ACT_SELECT,      /* SELECT：短按 Tab，长按 2 秒切换目标电脑 */
     TD_ACT_RECONNECT,
     TD_ACT_QUIT
 } td_action;

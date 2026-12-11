@@ -30,14 +30,14 @@ int main(void) {
     for (int i = 0; i < n; i++) {
         for (int j = i + 1; j < n; j++)
             if (all[i].evdev_code == all[j].evdev_code) dup++;
-        if (all[i].action == TD_ACT_KEY) {
+        if (all[i].action == TD_ACT_KEY || all[i].action == TD_ACT_SELECT) {
             if (!valid_dom_code(all[i].code)) bad_code++;
         } else if (all[i].code != NULL) {
             bad_code++;
         }
     }
     CHECK(dup == 0, "evdev codes unique");
-    CHECK(bad_code == 0, "KEY bindings carry valid DOM codes, others NULL");
+    CHECK(bad_code == 0, "KEY/SELECT bindings carry valid DOM codes, others NULL");
 
     const td_key_binding *b;
     b = td_keys_lookup(0x130);
@@ -52,8 +52,11 @@ int main(void) {
     CHECK(b && b->action == TD_ACT_KEY && strcmp(b->code, "ShiftLeft") == 0, "L2 -> ShiftLeft");
     b = td_keys_lookup(0x139);
     CHECK(b && b->action == TD_ACT_KEY && strcmp(b->code, "ControlLeft") == 0, "R2 -> ControlLeft");
+    b = td_keys_lookup(0x13a);
+    CHECK(b && b->action == TD_ACT_SELECT && strcmp(b->code, "Tab") == 0,
+          "Select -> Tab (short press), switch target (hold)");
     b = td_keys_lookup(0x13b);
-    CHECK(b && b->action == TD_ACT_CONFIRM, "Start -> confirm");
+    CHECK(b && b->action == TD_ACT_START, "Start -> confirm (short press), exit (hold)");
     b = td_keys_lookup(0x13c);
     CHECK(b && b->action == TD_ACT_QUIT, "Mode -> quit (short press reconnects, hold exits)");
     b = td_keys_lookup(0x222);

@@ -20,6 +20,7 @@ static state_style style_of(td_ui_state st) {
     case TD_UI_SEARCHING:  return (state_style){ 0x141414FF, 0xDCA028FF };
     case TD_UI_PAIRING:    return (state_style){ 0x141414FF, 0xDCA028FF };
     case TD_UI_NEED_CODE:  return (state_style){ 0x101010FF, 0xDCA028FF };
+    case TD_UI_PICK:       return (state_style){ 0x141414FF, 0xDCA028FF };
     case TD_UI_REFUSED:    return (state_style){ 0x1A1010FF, 0xC83C3CFF };
     case TD_UI_DISCONNECTED:
     default:               return (state_style){ 0x141414FF, 0xC83C3CFF };
@@ -93,6 +94,9 @@ struct td_ui {
     char peer[64];
     char fp[80];
     char hint[96];
+    char list[TD_UI_LIST_MAX][96];
+    int nlist;
+    int sel;
 };
 
 static void draw_text(td_ui *ui, int x, int y, const char *s, int scale, uint8_t r, uint8_t g, uint8_t b) {
@@ -214,6 +218,7 @@ static const char *state_word(td_ui_state st) {
     case TD_UI_CONNECTED:  return "已连接";
     case TD_UI_REFUSED:    return "连接被拒绝";
     case TD_UI_NEED_CODE:  return "";
+    case TD_UI_PICK:       return "选择电脑";
     case TD_UI_DISCONNECTED:
     default:               return "已断开";
     }
@@ -273,6 +278,21 @@ void td_ui_set_hint(td_ui *ui, const char *hint) {
     copy_upper(ui->hint, sizeof ui->hint, hint);
 }
 
+void td_ui_set_list(td_ui *ui, const char *const *items, int n, int sel) {
+    if (n < 0) n = 0;
+    if (n > TD_UI_LIST_MAX) n = TD_UI_LIST_MAX;
+    ui->nlist = 0;
+    for (int i = 0; i < n; i++) {
+        const char *s = items[i] ? items[i] : "";
+        size_t len = strlen(s);
+        if (len >= sizeof ui->list[0]) len = sizeof ui->list[0] - 1;
+        memcpy(ui->list[i], s, len);
+        ui->list[i][len] = '\0';
+        ui->nlist++;
+    }
+    ui->sel = sel;
+}
+
 void td_ui_render(td_ui *ui) {
     state_style st = style_of(ui->state);
 
@@ -307,6 +327,20 @@ void td_ui_render(td_ui *ui) {
         if (ui->detail[0]) draw_centered_mixed(ui, (SCR_H - 24 * 2) / 2 + 70, ui->detail, 4, 2, 190, 190, 190);
     }
 
+    /* 候选电脑列表（选择目标电脑） */
+    if (ui->state == TD_UI_PICK) {
+        int y0 = (SCR_H - 24 * 3) / 2 + 120;
+        if (ui->nlist == 0) {
+            draw_centered_mixed(ui, y0, "没有找到电脑", 3, 2, 180, 180, 180);
+        } else {
+            for (int i = 0; i < ui->nlist; i++) {
+                int on = (i == ui->sel);
+                draw_centered_mixed(ui, y0 + i * 34, ui->list[i], on ? 4 : 3, 2,
+                                    on ? 255 : 150, on ? 230 : 150, on ? 120 : 150);
+            }
+        }
+    }
+
     /* 底部信息：对端名字 + 指纹前缀 + 提示 */
     if (ui->peer[0]) {
         int y = SCR_H - 24 - 7 * 3;
@@ -321,6 +355,10 @@ void td_ui_render(td_ui *ui) {
         if (ui->hint[0] && ui->state != TD_UI_NEED_CODE)
             draw_centered_mixed(ui, y - 24 * 2 - 18, ui->hint, 3, 2, 150, 150, 150);
     }
+
+    /* 常驻操作提示：用户随时知道怎么退出、怎么换电脑。 */
+    if (ui->state != TD_UI_PICK && ui->state != TD_UI_NEED_CODE)
+        draw_centered_mixed(ui, SCR_H - 96, "长按 START 退出  长按 SELECT 换电脑", 2, 2, 110, 110, 120);
 
     SDL_RenderPresent(ui->ren);
 }
