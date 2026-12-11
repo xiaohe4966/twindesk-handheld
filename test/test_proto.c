@@ -9,6 +9,12 @@ static int failures = 0;
 
 static int has(const char *s, const char *sub) { return s && strstr(s, sub) != NULL; }
 
+static char cb_type[32];
+static void on_cb(void *ud, const char *type, const char *text) {
+    (void)ud; (void)text;
+    snprintf(cb_type, sizeof cb_type, "%s", type);
+}
+
 #define FP "c116ba42140197704cbb563d3282ff218751c1a2ad3ebd3a9785c6ef7df89271"
 #define NW "00112233445566778899aabbccddeeff"
 #define NM "ffeeddccbbaa99887766554433221100"
@@ -86,6 +92,13 @@ int main(void) {
         free(m);
     }
     {
+        char *m = td_proto_msg_pair_sync_remote(1);
+        CHECK(has(m, "\"t\":\"pair.sync\"") && has(m, "\"feature\":\"remote\"") &&
+              has(m, "\"dir\":\"out\"") && has(m, "\"on\":1"),
+              "pair.sync asks the computer to turn Remote on");
+        free(m);
+    }
+    {
         char *m = td_proto_msg_ping(12345);
         CHECK(has(m, "\"t\":\"ping\"") && has(m, "\"ts\":12345"), "ping message");
         free(m);
@@ -123,8 +136,9 @@ int main(void) {
         CHECK(strcmp(td_proto_peer_id(p), "mac-9") == 0, "pair.ok stores macId");
         CHECK(strcmp(td_proto_peer_name(p), "wkMac-mini") == 0, "pair.ok stores macName");
 
-        td_proto_handle(p, "{\"t\":\"welcome\",\"v\":1,\"macId\":\"mac-9\",\"os\":\"mac\"}", NULL, 0);
+        td_proto_handle(p, "{\"t\":\"welcome\",\"v\":1,\"macId\":\"mac-9\",\"macName\":\"wkMac-mini\",\"os\":\"mac\"}", NULL, 0);
         CHECK(td_proto_state(p) == TD_ST_READY, "welcome -> READY");
+        CHECK(strcmp(td_proto_peer_name(p), "wkMac-mini") == 0, "welcome stores macName");
 
         td_proto_handle(p, "{\"t\":\"error\",\"code\":\"bad_token\",\"message\":\"Not paired with this Mac\"}", NULL, 0);
         CHECK(td_proto_state(p) == TD_ST_ERROR, "error -> ERROR");
@@ -151,6 +165,16 @@ int main(void) {
         CHECK(td_proto_state(p) == TD_ST_IDLE, "idle message ignored");
         td_proto_handle(p, "not json", NULL, 0);
         CHECK(td_proto_state(p) == TD_ST_IDLE, "malformed message ignored");
+
+        /* 电脑回报遥控开关已打开。 */
+        td_proto_set_cb(p, on_cb, NULL);
+        cb_type[0] = '\0';
+        td_proto_handle(p, "{\"t\":\"pair.sync\",\"feature\":\"remote\",\"dir\":\"in\",\"on\":true}", NULL, 0);
+        CHECK(strcmp(cb_type, "remote_enabled") == 0, "pair.sync remote on -> remote_enabled");
+        cb_type[0] = '\0';
+        td_proto_handle(p, "{\"t\":\"pair.sync\",\"feature\":\"clipboard\",\"dir\":\"out\",\"on\":true}", NULL, 0);
+        CHECK(cb_type[0] == '\0', "pair.sync of another feature is ignored");
+        td_proto_set_cb(p, NULL, NULL);
 
         td_proto_free(p);
     }

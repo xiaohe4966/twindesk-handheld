@@ -27,6 +27,7 @@ enum {
  *   "error"        text = message
  *   "need_pong"    text = ""
  *   "rtt"          text = ""
+ *   "remote_enabled" text = ""   电脑已打开遥控开关
  */
 typedef void (*td_proto_cb)(void *ud, const char *type, const char *text);
 
@@ -85,6 +86,11 @@ char *td_proto_msg_pair_start(const char *id, const char *name, const char *comm
 char *td_proto_msg_pair_reveal(const char *nonce_hex);
 char *td_proto_msg_pair_confirm(void);
 char *td_proto_msg_hello(const char *id, const char *name, const char *token);
+
+/* 请求电脑打开（或关闭）遥控开关。官方 Android 客户端同款：pair.sync
+ * feature=remote dir=out on=1；电脑端 pairsync.js 会把 settings.remote.allow
+ * 打开并加载 PhoneRemote。 */
+char *td_proto_msg_pair_sync_remote(int on);
 
 /* 处理一条对端消息。返回 1 表示本次算出了 SAS 码（已写入 sas_out），否则 0。 */
 int td_proto_handle(td_proto *p, const char *json_text, char *sas_out, size_t sas_cap);

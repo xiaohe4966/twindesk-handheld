@@ -247,6 +247,15 @@ char *td_proto_msg_pair_reveal(const char *nonce_hex) {
     return finish(o);
 }
 
+char *td_proto_msg_pair_sync_remote(int on) {
+    td_json *o = td_json_obj_new();
+    td_json_obj_set_str(o, "t", "pair.sync");
+    td_json_obj_set_str(o, "feature", "remote");
+    td_json_obj_set_str(o, "dir", "out");
+    td_json_obj_set_int(o, "on", on ? 1 : 0);
+    return finish(o);
+}
+
 char *td_proto_msg_pair_confirm(void) {
     td_json *o = td_json_obj_new();
     td_json_obj_set_str(o, "t", "pair.confirm");
@@ -292,6 +301,8 @@ int td_proto_handle(td_proto *p, const char *json_text, char *sas_out, size_t sa
         p->state = TD_ST_PAIRED;
         if (p->cb) p->cb(p->ud, "paired", "");
     } else if (strcmp(t, "welcome") == 0) {
+        copy_str(p->peer_name, sizeof p->peer_name, td_json_get_str(m, "macName", ""));
+        copy_str(p->peer_id, sizeof p->peer_id, td_json_get_str(m, "macId", ""));
         p->state = TD_ST_READY;
         if (p->cb) p->cb(p->ud, "welcome", json_text);
     } else if (strcmp(t, "remote.state") == 0) {
@@ -311,6 +322,11 @@ int td_proto_handle(td_proto *p, const char *json_text, char *sas_out, size_t sa
             p->last_ping_local_ms = 0;
             if (p->cb) p->cb(p->ud, "rtt", "");
         }
+    } else if (strcmp(t, "pair.sync") == 0) {
+        /* 电脑端把遥控开关打开了（它的 pairsync.check() 回报）。 */
+        if (strcmp(td_json_get_str(m, "feature", ""), "remote") == 0 &&
+            td_json_get_bool(m, "on", 0))
+            if (p->cb) p->cb(p->ud, "remote_enabled", "");
     }
     /* "idle" 及其它未知消息直接忽略（协议规定旧端忽略新字段/新消息）。 */
 

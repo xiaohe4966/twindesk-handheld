@@ -17,6 +17,8 @@
 | `src/td_ui` — SDL2 状态界面（点阵 SAS 码，无外部字体） | ✅ 完成 |
 | `src/td_main` — 主循环（配对/登录状态机、修饰键、指针、背光、重连） | ✅ 完成 |
 | 交叉编译与掌机部署（arm64 交叉编译 + DarkOS Finder 部署） | ✅ 完成 |
+| 掌机端中文界面（内置点阵中文字库，无需外部字体） | ✅ 完成 |
+| 请求电脑打开遥控开关（`pair.sync`，与官方 Android 客户端同款） | ✅ 完成 |
 
 协议核心已与真实 Mac 端（TwinDesk 桌面版）联调通过，并用 TLS 假主机做了全链路回归。
 
@@ -30,14 +32,16 @@ node tools/integration_test.js # 端到端：TLS 假主机 + 真 C 客户端，1
 ```
 
 端到端覆盖：`pair.start → pair.nonce → pair.reveal → SAS 交叉核对 → pair.confirm
-→ pair.ok → hello → welcome → remote.hello → remote.state → remote.* 遥控消息 → ping/pong`。
+→ pair.ok → hello → welcome → remote.hello → remote.state（遥控关闭）→ pair.sync 请求开遥控
+→ pair.sync 回报 → remote.hello → remote.state（allowed）→ remote.* 遥控消息 → ping/pong`。
 
 ## 目录结构
 
 ```
-src/    td_crypto  td_json  td_ws  td_proto  td_input  td_ui  td_keys  td_main
+src/    td_crypto  td_json  td_ws  td_proto  td_input  td_ui  td_keys  td_font  td_main
 test/   单元测试 + 黄金向量（由官方实现生成）
 tools/  mock_host.js（TLS 假主机） it_client.c（联调客户端） integration_test.js
+        gen_cn_font.py（生成内置中文点阵字库）
 deploy/ build.sh（arm64 交叉编译） deploy_to_handheld.py（DarkOS Finder 部署） tdh.sh
 docs/   设计与实现计划
 ```
@@ -56,7 +60,12 @@ python3 deploy/deploy_to_handheld.py       # 上传到 192.168.2.50，注册 POR
 **Mac 端先做两件事**，否则连上也没反应：
 
 1. TwinDesk › Remote 页，打开开关（默认关闭）。
+   掌机发现电脑没开这个开关时，会像官方 Android 客户端那样自动发
+   `pair.sync` 请求电脑打开它，屏幕上会显示「正在请求电脑开启遥控」。
 2. 系统设置 › 隐私与安全性 › 辅助功能，勾选 TwinDesk。
+
+另外电脑的鼠标必须在本机（不在另一台电脑上遥控），否则电脑会回
+「电脑鼠标在另一台设备上」，掌机也会把这句话显示出来。
 
 **配对**：首次启动会扫描局域网里的 Mac，掌机屏幕显示 6 位数字，与 Mac 上 TwinDesk
 配对窗口的数字核对一致后，按掌机 START 确认。之后 token 存在 `/ports/tdh/config.json`，
@@ -72,16 +81,20 @@ python3 deploy/deploy_to_handheld.py       # 上传到 192.168.2.50，注册 POR
 | X / Y | F / T |
 | L1 / R1（连按加速） | 屏幕背光 + / − |
 | L2 / R2（按住） | Shift / Ctrl 修饰键，可与其它键组合 |
-| SELECT / START | Tab / Enter（START 也用于配对确认） |
-| MODE | 立即重连 |
+| SELECT / START | Tab / Enter（START 也用于配对确认、被拒绝时重试开遥控） |
+| MODE 短按 | 立即重连 |
+| MODE 长按 2 秒 | 退出程序，回到 ES 菜单 |
 | 十字键 | 指针步进 |
 
 **排错**：日志在掌机 `/ports/tdh/stdout.log`，可用 DarkOS Finder 的
 `/api/read?path=/ports/tdh/stdout.log` 读取。常见问题：
 
 - 屏幕一直 SEARCHING：Mac 与掌机不在同一网段，或 TwinDesk 没在运行。
-- 连上但按了没反应：TwinDesk 的 Remote 开关没开（界面会显示原因），或
-  Mac 未授权辅助功能（界面提示 ACCESSIBILITY PERMISSION）。
+- 显示「连接被拒绝 / 电脑未开启遥控开关」：电脑的 Remote 开关没开，
+  掌机会自动请求打开；若一直不行，在 Mac 的 Remote 页手动打开。
+- 显示「电脑鼠标在另一台设备上」：电脑的鼠标跑到另一台被控电脑上去了，
+  先在电脑上切回来。
+- 按键没反应：Mac 未授权辅助功能（掌机会提示需要辅助功能权限）。
 - 显示 CERT CHANGED：Mac 重装过 TwinDesk，按提示重新配对即可。
 
 ## 协议要点
@@ -89,6 +102,7 @@ python3 deploy/deploy_to_handheld.py       # 上传到 192.168.2.50，注册 POR
 - 传输：TLS/WSS，TCP 47800；UDP 47801 广播发现（probe 单播回应）
 - 安全：证书指纹 pinning；配对用承诺-揭示 + 6 位 SAS 码人工比对
 - 遥控通道：`os:'android'` 的 `remote.*` 消息（`mm/kd/ku/md/mu/wh`）
+- 开关同步：`pair.sync {feature:'remote', dir:'out', on:1}` 请求电脑打开遥控
 
 ## 许可
 

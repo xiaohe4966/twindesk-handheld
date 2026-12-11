@@ -1,6 +1,6 @@
 // 掌机端主程序：evdev -> remote.* 遥控，配对/登录状态机，断线退避重连。
 // 环境变量（联调/上机校准用）：
-//   TDH_CONFIG     配置文件路径，默认 /ports/tdh/config.json
+//   TDH_CONFIG     配置文件路径，默认 /roms/ports/tdh/config.json
 //   TDH_INPUT      evdev 设备，默认 /dev/input/event0
 //   TDH_BACKLIGHT  背光 brightness 路径，默认 /sys/class/backlight/backlight/brightness
 //   TDH_DEBUG=1    打印收到的 evdev 事件（实机键码校准）
@@ -24,7 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define DEFAULT_CONFIG    "/ports/tdh/config.json"
+#define DEFAULT_CONFIG    "/roms/ports/tdh/config.json"
 #define DEFAULT_INPUT     "/dev/input/event0"
 #define DEFAULT_BACKLIGHT "/sys/class/backlight/backlight/brightness"
 
@@ -39,6 +39,9 @@
 #define BRIGHT_MIN_STEP 4
 #define BRIGHT_MAX_STEP 30
 #define BRIGHT_ACCEL_MS 350
+#define QUIT_HOLD_MS   2000
+#define REMOTE_RETRY_MS 1000
+#define REMOTE_RETRY_MAX 10
 
 typedef struct {
     char device_id[33];
@@ -72,6 +75,12 @@ typedef struct {
     int drop_token;        /* error code == bad_token，tick 末尾清 token 重新配对 */
     int disco_on;
     char remote_why[128];
+    int remote_enable_sent; /* 本会话已请求电脑打开遥控开关 */
+    int remote_retry;        /* remote.hello 重试次数 */
+    long next_remote_retry_ms;
+    int quit_hold;           /* MODE 正按住 */
+    long quit_hold_ms;
+    int quit_requested;
 
     double acc_x, acc_y;
     long next_ping_ms, next_probe_ms, next_connect_ms;
@@ -186,13 +195,17 @@ static void drop_ws(app *a, const char *why) {
     a->ready = 0;
     a->remote_allowed = 0;
     a->hello_sent = a->remote_hello_sent = a->reveal_sent = a->confirm_sent = a->persisted = 0;
+    a->remote_enable_sent = a->remote_retry = 0;
     a->nheld = 0;
     if (why && why[0]) td_ui_set_state(a->ui, TD_UI_DISCONNECTED, why);
     schedule_reconnect(a);
 }
 
+static int g_debug = 0;
+
 static void send_json(app *a, char *json) {
     if (!json) return;
+    if (g_debug) fprintf(stderr, "[tx] %s\n", json);
     if (a->ws && td_ws_send_text(a->ws, json) != 0) {
         free(json);
         drop_ws(a, "CONNECTION LOST");
@@ -208,12 +221,43 @@ static void send_key(app *a, const char *code, int down) {
 
 /* ---------------- 协议事件 ---------------- */
 
+/* 官方错误码 → 中文（协议 P.E）。没有对应翻译时返回 NULL。 */
+static const char *error_zh(const char *code) {
+    if (!code || !code[0]) return NULL;
+    if (!strcmp(code, "version_mismatch")) return "协议版本不匹配";
+    if (!strcmp(code, "bad_token")) return "配对已失效，请重新配对";
+    if (!strcmp(code, "pair_refused")) return "电脑拒绝配对";
+    if (!strcmp(code, "pair_timeout")) return "配对超时";
+    if (!strcmp(code, "busy")) return "电脑正与其他设备连接";
+    if (!strcmp(code, "replaced")) return "已被其他设备取代";
+    if (!strcmp(code, "released")) return "电脑已断开连接";
+    if (!strcmp(code, "asleep")) return "电脑已休眠";
+    if (!strcmp(code, "bad_message")) return "消息格式有误";
+    return NULL;
+}
+
+/* 电脑端 why 文案 → 中文。认不出来就原样显示（UI 会转成大写 ASCII）。 */
+static const char *why_zh(const char *why) {
+    if (!why || !why[0]) return "";
+    if (strstr(why, "Remote is off")) return "电脑未开启遥控开关";
+    if (strstr(why, "mouse is on another device")) return "电脑鼠标在另一台设备上，请先切回本机";
+    return why;
+}
+
+/* 请求电脑打开遥控开关（官方 Android 客户端同款 pair.sync）。 */
+static void request_remote_enable(app *a) {
+    if (!a->ready || a->remote_enable_sent) return;
+    a->remote_enable_sent = 1;
+    send_json(a, td_proto_msg_pair_sync_remote(1));
+    td_ui_set_state(a->ui, TD_UI_PAIRING, "正在请求电脑开启遥控");
+}
+
 static void on_proto(void *ud, const char *type, const char *text) {
     app *a = ud;
     if (strcmp(type, "code") == 0) {
         td_ui_set_state(a->ui, TD_UI_NEED_CODE, "");
         td_ui_set_code(a->ui, text);
-        td_ui_set_hint(a->ui, "PRESS START TO CONFIRM");
+        td_ui_set_hint(a->ui, "请核对数字，按 START 确认");
     } else if (strcmp(type, "paired") == 0) {
         copy_str(a->cfg.token, sizeof a->cfg.token, td_proto_token(a->proto));
         copy_str(a->cfg.peer_id, sizeof a->cfg.peer_id, td_proto_peer_id(a->proto));
@@ -222,28 +266,46 @@ static void on_proto(void *ud, const char *type, const char *text) {
         a->persisted = 1;
         a->disco_on = 0;
         td_proto_discover_stop(a->proto);
-        td_ui_set_state(a->ui, TD_UI_PAIRING, "PAIRED, LOGGING IN");
+        td_ui_set_peer(a->ui, td_proto_peer_name(a->proto), a->cfg.peer_fp);
+        td_ui_set_state(a->ui, TD_UI_PAIRING, "配对成功，正在登录");
     } else if (strcmp(type, "welcome") == 0) {
         a->ready = 1;
         a->backoff_ms = 0;
         td_ui_set_state(a->ui, TD_UI_CONNECTED, NULL);
+        td_ui_set_peer(a->ui, td_proto_peer_name(a->proto), a->cfg.peer_fp);
         save_config(a);   /* peer_ip/port/fp 都在连上时更新过 */
+    } else if (strcmp(type, "remote_enabled") == 0) {
+        /* 电脑把遥控开关打开了：重新握手一次拿最新的 remote.state。 */
+        a->remote_hello_sent = 0;
+        a->next_remote_retry_ms = 0;
+        td_ui_set_state(a->ui, TD_UI_PAIRING, "电脑已开启遥控，正在连接");
     } else if (strcmp(type, "remote_state") == 0) {
         td_json *j = td_json_parse(text, strlen(text));
         int allowed = j ? td_json_get_bool(j, "allowed", 0) : 0;
         int text_ok = j ? td_json_get_bool(j, "text", 1) : 1;
+        int off = j ? td_json_get_bool(j, "off", 0) : 0;
         const char *why = j ? td_json_get_str(j, "why", "") : "";
         copy_str(a->remote_why, sizeof a->remote_why, why);
         td_json_free(j);
         a->remote_allowed = allowed;
         if (!allowed) {
-            td_ui_set_state(a->ui, TD_UI_REFUSED, a->remote_why);
+            td_ui_set_state(a->ui, TD_UI_REFUSED, off ? "电脑未开启遥控开关" : why_zh(why));
+            if (off) request_remote_enable(a);   /* 电脑没开遥控，掌机替它打开 */
         } else {
+            a->remote_retry = 0;
             td_ui_set_state(a->ui, TD_UI_CONNECTED, NULL);
-            td_ui_set_hint(a->ui, text_ok ? "" : "MAC MAY NEED ACCESSIBILITY PERMISSION");
+            td_ui_set_hint(a->ui, text_ok ? "" : "打字需电脑开启辅助功能权限");
         }
     } else if (strcmp(type, "error") == 0) {
-        td_ui_set_state(a->ui, TD_UI_REFUSED, text);
+        td_json *j = td_json_parse(text, strlen(text));
+        const char *code = j ? td_json_get_str(j, "code", "") : "";
+        const char *msg = j ? td_json_get_str(j, "message", "") : "";
+        const char *zh = error_zh(code);
+        char line[256];
+        if (zh) snprintf(line, sizeof line, "%s", zh);
+        else snprintf(line, sizeof line, "%s%s%s", code, (code[0] && msg[0]) ? ": " : "", msg);
+        td_json_free(j);
+        td_ui_set_state(a->ui, TD_UI_REFUSED, line);
         if (strcmp(td_proto_last_error_code(a->proto), "bad_token") == 0) a->drop_token = 1;
     }
 }
@@ -266,6 +328,14 @@ static void set_held(app *a, int code, int on) {
 
 static int shift_down(app *a) { return is_held(a, 0x138); }
 static int ctrl_down(app *a)  { return is_held(a, 0x139); }
+
+/* 确认配对码：只有在等码状态、且还没确认过时才发 pair.confirm。 */
+static void confirm_pair(app *a) {
+    if (a->confirm_sent || td_proto_state(a->proto) != TD_ST_NEED_CODE) return;
+    a->confirm_sent = 1;
+    send_json(a, td_proto_msg_pair_confirm());
+    td_ui_set_state(a->ui, TD_UI_PAIRING, "等待电脑确认");
+}
 
 static void backlight_apply(app *a, int dir) {
     long t = now_ms();
@@ -290,6 +360,15 @@ static void backlight_apply(app *a, int dir) {
     lseek(fd, 0, SEEK_SET);
     if (write(fd, buf, (size_t)len) < 0) { /* 只读背光就算了 */ }
     close(fd);
+}
+
+static void do_reconnect(app *a) {
+    td_ui_set_state(a->ui, TD_UI_SEARCHING, "正在重连");
+    if (a->ws) { td_ws_close(a->ws); a->ws = NULL; }
+    a->ready = 0;
+    a->remote_allowed = 0;
+    a->backoff_ms = 0;
+    a->next_connect_ms = 0;
 }
 
 static void key_action(app *a, const td_key_binding *b, int down) {
@@ -349,23 +428,29 @@ static void key_action(app *a, const td_key_binding *b, int down) {
         break;
     case TD_ACT_CONFIRM:
         if (!down) return;
-        if (!a->confirm_sent && td_proto_state(a->proto) == TD_ST_NEED_CODE) {
-            a->confirm_sent = 1;
-            send_json(a, td_proto_msg_pair_confirm());
-            td_ui_set_state(a->ui, TD_UI_PAIRING, "WAITING FOR MAC");
+        if (td_proto_state(a->proto) == TD_ST_NEED_CODE) confirm_pair(a);
+        else if (a->ready && !a->remote_allowed) {
+            /* 被拒绝时按 START 再请求一次电脑打开遥控开关。 */
+            a->remote_enable_sent = 0;
+            request_remote_enable(a);
         }
         break;
     case TD_ACT_RECONNECT:
         if (!down) return;
-        td_ui_set_state(a->ui, TD_UI_SEARCHING, "RECONNECTING");
-        if (a->ws) { td_ws_close(a->ws); a->ws = NULL; }
-        a->ready = 0;
-        a->remote_allowed = 0;
-        a->backoff_ms = 0;
-        a->next_connect_ms = 0;
+        do_reconnect(a);
+        break;
+    case TD_ACT_QUIT:
+        /* MODE：短按重连，按住 2 秒退出程序回 ES 菜单。 */
+        if (down) {
+            a->quit_hold = 1;
+            a->quit_hold_ms = now_ms();
+            td_ui_set_hint(a->ui, "按住 2 秒退出程序");
+        } else {
+            a->quit_hold = 0;
+            if (!a->quit_requested) do_reconnect(a);
+        }
         break;
     case TD_ACT_NONE:
-    case TD_ACT_QUIT:
     default:
         break;
     }
@@ -373,11 +458,23 @@ static void key_action(app *a, const td_key_binding *b, int down) {
 
 static void on_input(void *ud, const td_ev *ev) {
     app *a = ud;
-    if (getenv("TDH_DEBUG"))
+    if (g_debug)
         fprintf(stderr, "[ev] kind=%d code=0x%x value=%d\n", ev->kind, ev->code, ev->value);
     if (ev->kind != TD_EV_BUTTON) return;
+
+    /* 等配对码时，START / SELECT 都当作「确认」，免得不同手柄键码不一样。 */
+    if (td_proto_state(a->proto) == TD_ST_NEED_CODE && ev->value != 0 &&
+        (ev->code == 0x13a || ev->code == 0x13b)) {
+        confirm_pair(a);
+        return;
+    }
+
     const td_key_binding *b = td_keys_lookup(ev->code);
-    if (!b) return;
+    if (!b) {
+        if (g_debug) fprintf(stderr, "[ev] unmapped button code=0x%x\n", ev->code);
+        return;
+    }
+    if (g_debug) fprintf(stderr, "[key] code=0x%x action=%d down=%d\n", ev->code, b->action, ev->value != 0);
     if (ev->value == 2) {
         /* 长按重复：只有指针步进和背光需要连发。 */
         if (b->action == TD_ACT_POINTER_UP || b->action == TD_ACT_POINTER_DOWN ||
@@ -409,11 +506,10 @@ static void connect_peer(app *a, const char *ip, int port, const char *fp) {
     td_ws *ws = td_ws_connect(ip, port, (fp && fp[0]) ? fp : NULL, err, sizeof err);
     if (!ws) {
         if (strstr(err, "certificate changed")) {
-            /* Mac 重装/换证书：旧配对信息全部作废，重新配对。 */
-            a->cfg.peer_fp[0] = a->cfg.token[0] = a->cfg.peer_ip[0] = '\0';
+            /* Mac 重装/换证书：清掉旧指纹和 token，重新配对同一个目标 IP。 */
+            a->cfg.peer_fp[0] = a->cfg.token[0] = '\0';
             save_config(a);
-            td_ui_set_state(a->ui, TD_UI_REFUSED, "CERT CHANGED - RE-PAIR");
-            start_discovery(a);
+            td_ui_set_state(a->ui, TD_UI_REFUSED, "证书已变更，请重新配对");
         } else {
             td_ui_set_state(a->ui, TD_UI_DISCONNECTED, err);
         }
@@ -427,30 +523,33 @@ static void connect_peer(app *a, const char *ip, int port, const char *fp) {
     a->ready = 0;
     a->remote_allowed = 0;
     a->hello_sent = a->remote_hello_sent = a->reveal_sent = a->confirm_sent = 0;
+    a->remote_enable_sent = a->remote_retry = 0;
     a->nheld = 0;
 
     const char *wfp = td_ws_peer_fp(ws);
     if (wfp && wfp[0]) copy_str(a->cfg.peer_fp, sizeof a->cfg.peer_fp, wfp);
     copy_str(a->cfg.peer_ip, sizeof a->cfg.peer_ip, ip);
     a->cfg.peer_port = port;
+    /* 固定目标也要显示对端名字，否则底部提示（退出/核对数字）没地方显示。 */
+    td_ui_set_peer(a->ui, a->cfg.peer_name[0] ? a->cfg.peer_name : "电脑", a->cfg.peer_fp);
 
     if (a->cfg.token[0]) {
         td_proto_restore(a->proto, a->cfg.peer_ip, a->cfg.peer_port, a->cfg.peer_fp,
                          a->cfg.token, a->cfg.peer_id, a->cfg.peer_name);
         send_json(a, td_proto_msg_hello(a->cfg.device_id, a->cfg.device_name, a->cfg.token));
         a->hello_sent = 1;
-        td_ui_set_state(a->ui, TD_UI_PAIRING, "LOGGING IN");
+        td_ui_set_state(a->ui, TD_UI_PAIRING, "正在登录");
     } else {
         td_proto_begin_pair(a->proto, a->cfg.peer_fp);
         char commit[65];
         td_proto_make_commit(a->proto, commit);
         send_json(a, td_proto_msg_pair_start(a->cfg.device_id, a->cfg.device_name, commit));
-        td_ui_set_state(a->ui, TD_UI_PAIRING, "PAIRING");
+        td_ui_set_state(a->ui, TD_UI_PAIRING, "等待配对");
     }
 }
 
 static void discovery_tick(app *a, long now) {
-    if (a->ws || a->cfg.token[0]) return;
+    if (a->ws || a->cfg.peer_ip[0]) return;   /* 配了固定目标就不再广播发现 */
     if (!a->disco_on) start_discovery(a);
     if (now >= a->next_probe_ms) {
         td_proto_discover_probe(a->proto);
@@ -464,7 +563,7 @@ static void discovery_tick(app *a, long now) {
         copy_str(peer, sizeof peer, name);
         td_json_free(j);
         td_ui_set_peer(a->ui, peer, td_proto_peer_fp(a->proto));
-        td_ui_set_state(a->ui, TD_UI_PAIRING, "FOUND");
+        td_ui_set_state(a->ui, TD_UI_PAIRING, "已找到电脑");
         connect_peer(a, td_proto_peer_ip(a->proto), td_proto_peer_port(a->proto),
                      td_proto_peer_fp(a->proto));
         return;
@@ -478,11 +577,12 @@ static void session_tick(app *a, long now) {
     int n;
     while ((n = td_ws_recv_text(a->ws, buf, sizeof buf, 0)) > 0) {
         char sas[7];
+        if (g_debug) fprintf(stderr, "[rx] %s\n", buf);
         td_proto_handle(a->proto, buf, sas, sizeof sas);
         if (sas[0]) {
             td_ui_set_state(a->ui, TD_UI_NEED_CODE, NULL);
             td_ui_set_code(a->ui, sas);
-            td_ui_set_hint(a->ui, "PRESS START TO CONFIRM");
+            td_ui_set_hint(a->ui, "请核对数字，按 START 确认");
         }
     }
     if (n < 0) { drop_ws(a, "CONNECTION LOST"); return; }
@@ -501,6 +601,13 @@ static void session_tick(app *a, long now) {
     }
     if (a->ready && !a->remote_hello_sent) {
         a->remote_hello_sent = 1;
+        a->next_remote_retry_ms = now + REMOTE_RETRY_MS;
+        send_json(a, td_proto_msg_hello_remote());
+    } else if (a->ready && !a->remote_allowed && a->remote_retry < REMOTE_RETRY_MAX &&
+               now >= a->next_remote_retry_ms) {
+        /* 还没被接管：再问一次电脑现在能不能遥控（电脑刚开开关时会回 allowed）。 */
+        a->remote_retry++;
+        a->next_remote_retry_ms = now + REMOTE_RETRY_MS;
         send_json(a, td_proto_msg_hello_remote());
     }
     if (a->ready && !a->drop_token && now >= a->next_ping_ms) {
@@ -531,6 +638,7 @@ static void session_tick(app *a, long now) {
 int main(void) {
     app a;
     memset(&a, 0, sizeof a);
+    g_debug = getenv("TDH_DEBUG") ? 1 : 0;
 
     const char *cfg = getenv("TDH_CONFIG");
     copy_str(a.cfg_path, sizeof a.cfg_path, cfg ? cfg : DEFAULT_CONFIG);
@@ -549,15 +657,20 @@ int main(void) {
         fprintf(stderr, "tdh: cannot create UI window\n");
         return 1;
     }
-    td_ui_set_state(a.ui, TD_UI_SEARCHING, "SEARCHING FOR MAC");
+    td_ui_set_state(a.ui, TD_UI_SEARCHING, "正在搜索电脑");
 
     new_proto(&a);
-    a.in = td_input_open(a.input_path);
+    /* 手柄不一定是 event0：先把 /dev/input 下所有 eventN 都收上，再退回指定设备。 */
+    a.in = td_input_open_dir("/dev/input");
     if (a.in) td_input_set_cb(a.in, on_input, &a);
-    else fprintf(stderr, "tdh: input %s unavailable, continuing without it\n", a.input_path);
+    else {
+        a.in = td_input_open(a.input_path);
+        if (a.in) td_input_set_cb(a.in, on_input, &a);
+        else fprintf(stderr, "tdh: 找不到输入设备 %s\n", a.input_path);
+    }
 
-    if (a.cfg.token[0] && a.cfg.peer_ip[0]) {
-        td_ui_set_state(a.ui, TD_UI_PAIRING, "LOGGING IN");
+    if (a.cfg.peer_ip[0]) {
+        td_ui_set_state(a.ui, TD_UI_PAIRING, a.cfg.token[0] ? "正在登录" : "正在连接");
         connect_peer(&a, a.cfg.peer_ip, a.cfg.peer_port, a.cfg.peer_fp);
     } else {
         start_discovery(&a);
@@ -573,7 +686,7 @@ int main(void) {
 
         if (a.in) td_input_poll(a.in);
         discovery_tick(&a, now);
-        if (!a.ws && now >= a.next_connect_ms && a.cfg.token[0] && a.cfg.peer_ip[0])
+        if (!a.ws && now >= a.next_connect_ms && a.cfg.peer_ip[0])
             connect_peer(&a, a.cfg.peer_ip, a.cfg.peer_port, a.cfg.peer_fp);
         if (a.ws) session_tick(&a, now);
 
@@ -582,8 +695,20 @@ int main(void) {
             a.cfg.token[0] = a.cfg.peer_id[0] = '\0';
             save_config(&a);
             drop_ws(&a, "PAIRING EXPIRED - RE-PAIR");
-            td_ui_set_state(a.ui, TD_UI_SEARCHING, "SEARCHING FOR MAC");
+            td_ui_set_state(a.ui, TD_UI_SEARCHING, "正在搜索电脑");
         }
+
+        if (a.quit_hold && !a.quit_requested) {
+            long left = QUIT_HOLD_MS - (now - a.quit_hold_ms);
+            if (left <= 0) {
+                a.quit_requested = 1;
+            } else {
+                char hint[64];
+                snprintf(hint, sizeof hint, "长按退出 %d", (int)((left + 999) / 1000));
+                td_ui_set_hint(a.ui, hint);
+            }
+        }
+        if (a.quit_requested) break;
 
         td_ui_render(a.ui);
 

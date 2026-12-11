@@ -66,15 +66,52 @@ def mkdir(path, name):
     return out
 
 
-def upload(path, relpath, local):
-    with open(local, "rb") as f:
-        data = f.read()
+def upload_bytes(path, relpath, data):
     out = api(f"/api/upload?path={q(path)}&relpath={q(relpath)}", data, method="POST", raw=True)
     print("upload", relpath, len(data), out)
 
 
+def upload(path, relpath, local):
+    with open(local, "rb") as f:
+        data = f.read()
+    upload_bytes(path, relpath, data)
+
+
 def read(path):
     return api("/api/read?path=" + q(path)).get("text", "")
+
+
+def download(path):
+    """取回文件原始字节；Finder 没有专门的下载接口时退回读文本。"""
+    for ep in ("/api/download?path=", "/api/get?path="):
+        try:
+            with urllib.request.urlopen(BASE + ep + q(path), timeout=120) as resp:
+                data = resp.read()
+            if data:
+                return data
+        except Exception:
+            pass
+    text = read(path)
+    return text.encode("utf-8") if text else b""
+
+
+def backup(path, stamp):
+    """覆盖之前先把原件留在同目录：<name>.bak_YYYYMMDD。已存在就不重复备份。"""
+    parent, name = path.rsplit("/", 1)
+    listing = api("/api/list?path=" + q(parent)).get("items", [])
+    if not any(i["name"] == name for i in listing):
+        return None
+    bak = f"{name}.bak_{stamp}"
+    if any(i["name"] == bak for i in listing):
+        print(f"backup exists: {parent}/{bak}")
+        return bak
+    data = download(path)
+    if not data:
+        print(f"backup skipped (cannot read {path})")
+        return None
+    upload_bytes(parent, bak, data)
+    print(f"backup {parent}/{bak} ({len(data)} bytes)")
+    return bak
 
 
 def write(path, text):
@@ -89,7 +126,12 @@ def ensure_dir(path, name):
 
 
 def main():
+    stamp = datetime.date.today().strftime("%Y%m%d")
     ensure_dir("/ports", "tdh")
+    # 覆盖前先在同目录留原件备份。
+    backup("/ports/tdh/tdh", stamp)
+    backup("/ports/tdh/tdh.sh", stamp)
+    backup("/ports_scripts/tdh.sh", stamp)
     upload("/ports/tdh", "tdh", f"{HERE}/tdh")
     upload("/ports/tdh", "tdh.sh", f"{HERE}/tdh.sh")
 
@@ -103,7 +145,6 @@ def main():
 
     gamelist = read("/ports_scripts/gamelist.xml")
     if "tdh.sh" not in gamelist:
-        stamp = datetime.date.today().strftime("%Y%m%d")
         write(f"/ports_scripts/gamelist.xml.bak_{stamp}", gamelist)
         idx = gamelist.rfind("</gameList>")
         write("/ports_scripts/gamelist.xml", gamelist[:idx] + ENTRY + gamelist[idx:])

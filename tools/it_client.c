@@ -46,6 +46,7 @@ int main(int argc, char **argv) {
     }
 
     int echoes = 0, got_welcome = 0, got_state = 0, got_pong = 0, failed = 0;
+    int got_off = 0, got_allowed = 0, got_sync = 0, sent_input = 0;
     int pinged = 0;
     long long deadline = now_ms() + 20000;
     char buf[8192];
@@ -87,15 +88,30 @@ int main(int argc, char **argv) {
             got_welcome = 1;
             printf("WELCOME\n");
             send_owned(w, td_proto_msg_hello_remote());
-            send_owned(w, td_proto_msg_move(-5, 12));
-            send_owned(w, td_proto_msg_key("KeyA", 1));
-            send_owned(w, td_proto_msg_key("KeyA", 0));
-            send_owned(w, td_proto_msg_button(0, 1));
-            send_owned(w, td_proto_msg_button(0, 0));
-            send_owned(w, td_proto_msg_wheel(0, 3));
+        } else if (strcmp(t, "pair.sync") == 0) {
+            /* 电脑回报遥控开关已开：再握手一次拿最新状态。 */
+            got_sync = 1;
+            printf("PAIR_SYNC %s\n", buf);
+            send_owned(w, td_proto_msg_hello_remote());
         } else if (strcmp(t, "remote.state") == 0) {
             got_state = 1;
             printf("REMOTE_STATE %s\n", buf);
+            int allowed = td_json_get_bool(m, "allowed", 0);
+            int off = td_json_get_bool(m, "off", 0);
+            if (off) {
+                /* 电脑没开遥控：像官方 Android 客户端那样请求它打开。 */
+                got_off = 1;
+                send_owned(w, td_proto_msg_pair_sync_remote(1));
+            } else if (allowed && !sent_input) {
+                got_allowed = 1;
+                sent_input = 1;
+                send_owned(w, td_proto_msg_move(-5, 12));
+                send_owned(w, td_proto_msg_key("KeyA", 1));
+                send_owned(w, td_proto_msg_key("KeyA", 0));
+                send_owned(w, td_proto_msg_button(0, 1));
+                send_owned(w, td_proto_msg_button(0, 0));
+                send_owned(w, td_proto_msg_wheel(0, 3));
+            }
         } else if (strcmp(t, "echo.remote") == 0) {
             echoes++;
             printf("ECHO %d %s\n", echoes, buf);
@@ -116,7 +132,8 @@ int main(int argc, char **argv) {
         td_json_free(m);
     }
 
-    int pass = !failed && got_welcome && got_state && echoes >= 6 && got_pong;
+    int pass = !failed && got_welcome && got_state && got_off && got_sync && got_allowed &&
+               echoes >= 6 && got_pong;
     printf(pass ? "INTEGRATION PASS\n" : "INTEGRATION FAIL\n");
 
     td_ws_close(w);

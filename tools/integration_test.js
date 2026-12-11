@@ -42,7 +42,11 @@ function runClient() {
         ['client exit 0', code === 0],
         ['INTEGRATION PASS', /INTEGRATION PASS/.test(out)],
         ['welcome received', /^WELCOME$/m.test(out)],
-        ['remote.state allowed', /REMOTE_STATE .*"allowed":true/.test(out)],
+        ['remote.state off seen', /REMOTE_STATE .*"off":true/.test(out)],
+        ['pair.sync remote requested', /"feature":"remote"/.test(mockOut)],
+        ['mock turned remote on', /remote switch ON/.test(mockOut)],
+        ['pair.sync ack seen', /PAIR_SYNC .*"on":true/.test(out)],
+        ['remote.state allowed after enabling', /REMOTE_STATE .*"allowed":true/.test(out)],
         ['pong received', /^PONG/m.test(out)],
         ['SAS codes agree', !!clientSas && clientSas === mockSas],
         ...['remote.mm', 'remote.kd', 'remote.ku', 'remote.md', 'remote.mu', 'remote.wh']

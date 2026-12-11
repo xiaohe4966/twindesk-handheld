@@ -55,7 +55,7 @@ int main(void) {
     b = td_keys_lookup(0x13b);
     CHECK(b && b->action == TD_ACT_CONFIRM, "Start -> confirm");
     b = td_keys_lookup(0x13c);
-    CHECK(b && b->action == TD_ACT_RECONNECT, "Mode -> reconnect");
+    CHECK(b && b->action == TD_ACT_QUIT, "Mode -> quit (short press reconnects, hold exits)");
     b = td_keys_lookup(0x222);
     CHECK(b && b->action == TD_ACT_POINTER_LEFT, "D-pad left -> pointer left");
     CHECK(td_keys_lookup(0x999) == NULL, "unknown code -> NULL");

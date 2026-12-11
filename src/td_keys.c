@@ -15,7 +15,7 @@ static const td_key_binding KEYS[] = {
     { 0x139, TD_ACT_KEY,         "ControlLeft" },   /* BTN_TR2 / R2 */
     { 0x13a, TD_ACT_KEY,         "Tab" },           /* BTN_SELECT */
     { 0x13b, TD_ACT_CONFIRM,     NULL },            /* BTN_START */
-    { 0x13c, TD_ACT_RECONNECT,   NULL },            /* BTN_MODE */
+    { 0x13c, TD_ACT_QUIT,        NULL },            /* BTN_MODE：短按重连，长按 2 秒退出 */
     { 0x220, TD_ACT_POINTER_UP,    NULL },          /* BTN_DPAD_UP */
     { 0x221, TD_ACT_POINTER_DOWN,  NULL },          /* BTN_DPAD_DOWN */
     { 0x222, TD_ACT_POINTER_LEFT,  NULL },          /* BTN_DPAD_LEFT */

@@ -67,6 +67,7 @@ wss.on('connection', (ws) => {
   console.log('[mock] client connected');
   let pending = null;       // 进行中的配对 {id,name,commit,nm,nw,code}
   let authed = false;       // hello 通过后为 true
+  let remoteAllow = false;  // 电脑端的遥控开关（默认关，和新装的 Mac 一样）
   const paired = new Map(); // deviceId -> token
   if (seedPaired) {
     const i = seedPaired.indexOf(':');
@@ -141,10 +142,30 @@ wss.on('connection', (ws) => {
     /* ---- 登录之后的遥控通道 ---- */
     if (m.t === 'remote.hello') {
       if (!authed) return fail('bad_message', '"remote.hello" is not allowed before welcome');
+      // 和真实 Mac 一样：遥控开关没开时只回状态，不接管输入。
+      if (!remoteAllow) {
+        return send({
+          t: 'remote.state', allowed: false, off: true,
+          why: 'Remote is off on this computer: turn it on in TwinDesk’s Remote page there',
+          voice: false, voiceWhy: 'Keyboard is off on this computer',
+        });
+      }
       return send({ t: 'remote.state', allowed: true, off: false, why: '', pad: false, text: true });
+    }
+    /* ---- 手机端请求电脑打开遥控开关（官方 Android 客户端同款） ---- */
+    if (m.t === 'pair.sync') {
+      if (!authed) return fail('bad_message', '"pair.sync" is not allowed before welcome');
+      if (m.feature === 'remote' && m.dir === 'out') {
+        remoteAllow = !!m.on;   // 真实 Mac 用 !!m.on，1/true 都算开
+        console.log(`[mock] remote switch ${remoteAllow ? 'ON' : 'OFF'} (pair.sync)`);
+        // 真实 Mac 的 pairsync.check() 会回报开关状态。
+        return send({ t: 'pair.sync', feature: 'remote', dir: 'in', on: remoteAllow });
+      }
+      return;
     }
     if (typeof m.t === 'string' && m.t.startsWith('remote.')) {
       if (!authed) return fail('bad_message', `"${m.t}" is not allowed before welcome`);
+      if (!remoteAllow) return fail('bad_message', 'Remote is off on this computer');
       console.log(`REMOTE ${m.t}`);
       return send({ t: 'echo.remote', m });
     }
