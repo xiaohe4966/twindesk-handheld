@@ -282,18 +282,18 @@ static int rb_fill(td_ws *w, int timeout_ms) {
 
 /* 确保缓冲区中至少有 n 字节。0 成功，-1 超时或出错（调用方按 alive 判断），
  * -2 关闭/内存不足。注意 wait 为 0（非阻塞轮询）时也要先真正读一次 socket。 */
+/* rb_need 的返回值：0 = 数据够了，-1 = 对端关闭，-2 = 出错，-3 = 超时（暂时没数据）。
+ * 超时和关闭必须分开：以前两者都返回 -1，客户端因此发现不了电脑挂断，
+ * 会一直抱着一条死连接而不重连。 */
 static int rb_need(td_ws *w, size_t n, long long deadline) {
     for (;;) {
         if (w->rlen - w->rpos >= n) return 0;
         long long wait = deadline - now_ms();
         if (wait < 0) wait = 0;
         int r = rb_fill(w, (int)wait);
-        if (r == -1) return -1;
-        if (r == -2) return -2;
-        if (r == 0) {
-            if (wait == 0 || now_ms() >= deadline) return -1;
-            continue;
-        }
+        if (r == 0) return -1;   /* 对端关闭 */
+        if (r == -1) return -3;  /* 超时 */
+        if (r == -2) return -2;  /* 出错 */
     }
 }
 
@@ -570,8 +570,8 @@ int td_ws_recv_text(td_ws *w, char *buf, size_t cap, int timeout_ms) {
         unsigned char *pl = NULL;
         size_t plen = 0;
         int r = ws_read_frame(w, deadline, &op, &fin, &pl, &plen);
-        if (r == -1) return 0;
-        if (r != 0) {
+        if (r == -3) return 0;             /* 暂时没数据 */
+        if (r == -1 || r == -2) {          /* 对端关闭或出错 */
             w->alive = 0;
             return -1;
         }

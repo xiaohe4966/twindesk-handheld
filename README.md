@@ -75,7 +75,7 @@ python3 deploy/deploy_to_handheld.py       # 上传到 192.168.2.50，注册 POR
 
 | 掌机键 | Mac 上 |
 |---|---|
-| 摇杆 | 鼠标移动 |
+| 左摇杆 / 右摇杆 | 鼠标移动 |
 | A | 鼠标左键 |
 | B | Escape |
 | X / Y | F / T |
@@ -86,8 +86,27 @@ python3 deploy/deploy_to_handheld.py       # 上传到 192.168.2.50，注册 POR
 | MODE 长按 2 秒 | 退出程序，回到 ES 菜单 |
 | 十字键 | 指针步进 |
 
+**摇杆适配**：掌机的摇杆在不同固件上是不同的 evdev 形态。R36MAX2 上
+`/dev/input/event0`（gamepad）是绝对位置轴，量程 `0..18`、中心 `9`；
+`/dev/input/event6`（GPIO Joystick Mouse）是增量轴（`EV_REL`）。
+注意 Linux 里 `ABS_X` 和 `REL_X` 码值都是 `0x00`，必须连命名空间一起区分。
+客户端按设备分别跟踪轴，绝对位置轴以启动时的值为中心换算，两路数据同时存在时
+优先用绝对位置那路。
+
+**远程看状态**：程序在掌机上开一个 HTTP 端口（默认 8081，可用环境变量
+`TDH_HTTP_PORT` 改），电脑侧直接访问：
+
+| 路径 | 内容 |
+|---|---|
+| `/state` | 连接状态、遥控开关、当前摇杆轴的值与工作方式（JSON） |
+| `/log` | 最近 400 行运行日志 |
+| `/health` | 存活探测 |
+| `/quit` | 让程序退出（方便换版本，不用在掌机上操作） |
+
 **排错**：日志在掌机 `/ports/tdh/stdout.log`，可用 DarkOS Finder 的
-`/api/read?path=/ports/tdh/stdout.log` 读取。常见问题：
+`/api/read?path=/ports/tdh/stdout.log` 读取（文件较大时用
+`/api/download?path=...` 拿原始字节，Finder 读大文件会报 gbk 解码错）。
+常见问题：
 
 - 屏幕一直 SEARCHING：Mac 与掌机不在同一网段，或 TwinDesk 没在运行。
 - 显示「连接被拒绝 / 电脑未开启遥控开关」：电脑的 Remote 开关没开，
@@ -96,6 +115,10 @@ python3 deploy/deploy_to_handheld.py       # 上传到 192.168.2.50，注册 POR
   先在电脑上切回来。
 - 按键没反应：Mac 未授权辅助功能（掌机会提示需要辅助功能权限）。
 - 显示 CERT CHANGED：Mac 重装过 TwinDesk，按提示重新配对即可。
+- 摇杆不动：看 `/state` 里 `axes` 字段。`REL` 说明设备报的是增量轴，
+  `--` 说明量程还没判定出来（先拨一下摇杆让程序看到摆幅）。
+- 连上后过十几秒自己断：电脑端 8 秒没听到消息就掐会话，掌机现在会 1 秒
+  心跳 + 12 秒无响应自动重连，日志里搜「主动重连」。
 
 ## 协议要点
 

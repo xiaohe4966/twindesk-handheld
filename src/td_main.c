@@ -5,10 +5,14 @@
 //   TDH_BACKLIGHT  背光 brightness 路径，默认 /sys/class/backlight/backlight/brightness
 //   TDH_DEBUG=1    打印收到的 evdev 事件（实机键码校准）
 //   TDH_TICKS=N    跑 N 个 16ms 帧后退出（无头冒烟测试）
+//   TDH_HTTP_PORT  状态/日志 HTTP 端口，默认 8081（电脑侧 http://掌机IP:端口/log）
+#include "td_axis.h"
 #include "td_crypto.h"
+#include "td_http.h"
 #include "td_input.h"
 #include "td_json.h"
 #include "td_keys.h"
+#include "td_log.h"
 #include "td_proto.h"
 #include "td_ui.h"
 #include "td_ws.h"
@@ -16,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,8 +38,10 @@
 #define PROBE_MS       2000
 #define BACKOFF_MIN_MS 1000
 #define BACKOFF_MAX_MS 10000
-#define DEADZONE       8000
-#define POINTER_SPEED  30.0
+#define DEADZONE_FRAC  0.15    /* 绝对位置轴的中心死区（占半量程比例） */
+#define POINTER_SPEED  30.0    /* 绝对位置轴：满偏时每帧移动的像素 */
+#define POINTER_REL_GAIN 1.2   /* 相对位移轴：每个位移单位折算的像素 */
+#define POINTER_MIN_HALF 8.0   /* 绝对位置轴的最小半量程，避免过于敏感 */
 #define DPAD_STEP      12
 #define BRIGHT_MIN_STEP 4
 #define BRIGHT_MAX_STEP 30
@@ -42,6 +49,8 @@
 #define QUIT_HOLD_MS   2000
 #define REMOTE_RETRY_MS 1000
 #define REMOTE_RETRY_MAX 10
+#define RX_TIMEOUT_MS  12000   /* 电脑超过这么久没消息就重连（电脑端 8 秒就断） */
+#define HTTP_PORT      8081
 
 typedef struct {
     char device_id[33];
@@ -85,6 +94,7 @@ typedef struct {
     double acc_x, acc_y;
     long next_ping_ms, next_probe_ms, next_connect_ms;
     long backoff_ms;
+    long last_rx_ms;          /* 最后一次收到电脑消息的时间 */
     int bright_step, bright_dir;
     long bright_ms;
 
@@ -102,9 +112,75 @@ static long now_ms(void) {
     return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* memmove：dst 和 src 可能是同一块内存（connect_peer 把 a->cfg.peer_ip
+ * 传进来又写回 a->cfg.peer_ip），snprintf 重叠读写会把内容搅成空串。 */
 static void copy_str(char *dst, size_t cap, const char *src) {
     if (!src) src = "";
-    snprintf(dst, cap, "%s", src);
+    if (!dst || cap == 0) return;
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memmove(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* ---------------- 状态快照（给 HTTP 线程看） ---------------- */
+
+typedef struct {
+    int  ready;
+    int  remote_allowed;
+    int  disco_on;
+    int  proto_state;
+    int  rtt_ms;
+    char peer_name[64];
+    char peer_ip[64];
+    char why[128];
+    char axes[768];
+} app_snapshot;
+
+static app_snapshot g_snap;
+static pthread_mutex_t g_snap_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void snapshot_update(app *a) {
+    pthread_mutex_lock(&g_snap_lock);
+    g_snap.ready = a->ready;
+    g_snap.remote_allowed = a->remote_allowed;
+    g_snap.disco_on = a->disco_on;
+    g_snap.proto_state = td_proto_state(a->proto);
+    g_snap.rtt_ms = td_proto_rtt_ms(a->proto);
+    copy_str(g_snap.peer_name, sizeof g_snap.peer_name, a->cfg.peer_name);
+    copy_str(g_snap.peer_ip, sizeof g_snap.peer_ip, a->cfg.peer_ip);
+    copy_str(g_snap.why, sizeof g_snap.why, a->remote_why);
+
+    /* 摇杆轴的实时状态：哪个设备、哪个轴、当前值、工作方式。 */
+    if (a->in) {
+        td_axis_info axes[64];
+        int n = td_input_axes(a->in, axes, 64);
+        size_t used = 0;
+        g_snap.axes[0] = '\0';
+        for (int i = 0; i < n; i++) {
+            const char *m = axes[i].mode == TD_AXIS_ABS ? "ABS" :
+                            axes[i].mode == TD_AXIS_REL ? "REL" : "--";
+            int w = snprintf(g_snap.axes + used, sizeof g_snap.axes - used,
+                             "%s%s:%s0x%02x %s v=%d rest=%d n=%ld 观测 %d..%d 声明 %d..%d",
+                             used ? " | " : "", td_input_dev_name(a->in, axes[i].dev),
+                             axes[i].rel ? "REL:" : "ABS:", axes[i].code, m, axes[i].value,
+                             axes[i].rest, axes[i].events, axes[i].obs_min, axes[i].obs_max,
+                             axes[i].cap_min, axes[i].cap_max);
+            if (w < 0 || (size_t)w >= sizeof g_snap.axes - used) break;
+            used += (size_t)w;
+        }
+    }
+    pthread_mutex_unlock(&g_snap_lock);
+}
+
+static void state_json(char *buf, size_t cap) {
+    pthread_mutex_lock(&g_snap_lock);
+    snprintf(buf, cap,
+             "{\"ready\":%d,\"remote_allowed\":%d,\"disco\":%d,\"proto_state\":%d,"
+             "\"rtt_ms\":%d,\"peer_name\":\"%s\",\"peer_ip\":\"%s\",\"why\":\"%s\",\"axes\":\"%s\"}",
+             g_snap.ready, g_snap.remote_allowed, g_snap.disco_on, g_snap.proto_state,
+             g_snap.rtt_ms, g_snap.peer_name, g_snap.peer_ip, g_snap.why, g_snap.axes);
+    pthread_mutex_unlock(&g_snap_lock);
 }
 
 /* ---------------- 配置持久化 ---------------- */
@@ -197,6 +273,7 @@ static void drop_ws(app *a, const char *why) {
     a->hello_sent = a->remote_hello_sent = a->reveal_sent = a->confirm_sent = a->persisted = 0;
     a->remote_enable_sent = a->remote_retry = 0;
     a->nheld = 0;
+    td_log_printf("[net] 断开：%s", why ? why : "");
     if (why && why[0]) td_ui_set_state(a->ui, TD_UI_DISCONNECTED, why);
     schedule_reconnect(a);
 }
@@ -271,6 +348,7 @@ static void on_proto(void *ud, const char *type, const char *text) {
     } else if (strcmp(type, "welcome") == 0) {
         a->ready = 1;
         a->backoff_ms = 0;
+        td_log_printf("[net] 已登录：%s", a->cfg.peer_name[0] ? a->cfg.peer_name : "电脑");
         td_ui_set_state(a->ui, TD_UI_CONNECTED, NULL);
         td_ui_set_peer(a->ui, td_proto_peer_name(a->proto), a->cfg.peer_fp);
         save_config(a);   /* peer_ip/port/fp 都在连上时更新过 */
@@ -285,11 +363,15 @@ static void on_proto(void *ud, const char *type, const char *text) {
         int text_ok = j ? td_json_get_bool(j, "text", 1) : 1;
         int off = j ? td_json_get_bool(j, "off", 0) : 0;
         const char *why = j ? td_json_get_str(j, "why", "") : "";
-        copy_str(a->remote_why, sizeof a->remote_why, why);
+        /* why 指向 json 树，free 之后就不能用了，先拷出来。 */
+        char why_buf[128];
+        copy_str(why_buf, sizeof why_buf, why);
+        copy_str(a->remote_why, sizeof a->remote_why, why_buf);
         td_json_free(j);
         a->remote_allowed = allowed;
+        td_log_printf("[remote] allowed=%d off=%d text=%d why=%s", allowed, off, text_ok, why_buf);
         if (!allowed) {
-            td_ui_set_state(a->ui, TD_UI_REFUSED, off ? "电脑未开启遥控开关" : why_zh(why));
+            td_ui_set_state(a->ui, TD_UI_REFUSED, off ? "电脑未开启遥控开关" : why_zh(why_buf));
             if (off) request_remote_enable(a);   /* 电脑没开遥控，掌机替它打开 */
         } else {
             a->remote_retry = 0;
@@ -372,6 +454,9 @@ static void do_reconnect(app *a) {
 }
 
 static void key_action(app *a, const td_key_binding *b, int down) {
+    if (g_debug)
+        td_log_printf("[act] 0x%03x -> %s%s", b->evdev_code,
+                      b->code ? b->code : "动作", down ? "（按下）" : "（松开）");
     switch (b->action) {
     case TD_ACT_KEY: {
         int mod = strcmp(b->code, "ShiftLeft") == 0 || strcmp(b->code, "ControlLeft") == 0;
@@ -460,6 +545,28 @@ static void on_input(void *ud, const td_ev *ev) {
     app *a = ud;
     if (g_debug)
         fprintf(stderr, "[ev] kind=%d code=0x%x value=%d\n", ev->kind, ev->code, ev->value);
+    if (ev->kind == TD_EV_BUTTON) {
+        /* 按键事件进日志环：实机键码校准全靠它。长按的重复事件（value==2）不进环，
+         * 否则按住一个键就能把 400 行的日志刷满。 */
+        if (ev->value != 2)
+            td_log_printf("[key] dev=%s code=0x%03x %s", td_input_dev_name(a->in, ev->dev),
+                          ev->code, ev->value ? "按下" : "松开");
+    } else if (ev->kind == TD_EV_AXIS) {
+        /* 轴事件只写文件：摇杆校准要看原始数值流，进环形缓冲会把它冲掉。 */
+        td_log_file_printf("[ax] dev=%s %s code=0x%02x value=%d",
+                           td_input_dev_name(a->in, ev->dev), ev->rel ? "REL" : "ABS",
+                           ev->code, ev->value);
+        static int seen[32];
+        static int nseen;
+        int known = 0;
+        for (int i = 0; i < nseen; i++) if (seen[i] == ev->code) known = 1;
+        if (!known && nseen < 32) {
+            seen[nseen++] = ev->code;
+            td_log_printf("[axis] dev=%s %s code=0x%03x 首个值 %d",
+                          td_input_dev_name(a->in, ev->dev), ev->rel ? "REL" : "ABS",
+                          ev->code, ev->value);
+        }
+    }
     if (ev->kind != TD_EV_BUTTON) return;
 
     /* 等配对码时，START / SELECT 都当作「确认」，免得不同手柄键码不一样。 */
@@ -471,6 +578,7 @@ static void on_input(void *ud, const td_ev *ev) {
 
     const td_key_binding *b = td_keys_lookup(ev->code);
     if (!b) {
+        td_log_printf("[key] code=0x%03x 还没映射", ev->code);
         if (g_debug) fprintf(stderr, "[ev] unmapped button code=0x%x\n", ev->code);
         return;
     }
@@ -525,6 +633,8 @@ static void connect_peer(app *a, const char *ip, int port, const char *fp) {
     a->hello_sent = a->remote_hello_sent = a->reveal_sent = a->confirm_sent = 0;
     a->remote_enable_sent = a->remote_retry = 0;
     a->nheld = 0;
+    a->last_rx_ms = now_ms();
+    td_log_printf("[net] 已连接 %s:%d", ip, port);
 
     const char *wfp = td_ws_peer_fp(ws);
     if (wfp && wfp[0]) copy_str(a->cfg.peer_fp, sizeof a->cfg.peer_fp, wfp);
@@ -578,6 +688,7 @@ static void session_tick(app *a, long now) {
     while ((n = td_ws_recv_text(a->ws, buf, sizeof buf, 0)) > 0) {
         char sas[7];
         if (g_debug) fprintf(stderr, "[rx] %s\n", buf);
+        a->last_rx_ms = now;
         td_proto_handle(a->proto, buf, sas, sizeof sas);
         if (sas[0]) {
             td_ui_set_state(a->ui, TD_UI_NEED_CODE, NULL);
@@ -585,7 +696,11 @@ static void session_tick(app *a, long now) {
             td_ui_set_hint(a->ui, "请核对数字，按 START 确认");
         }
     }
-    if (n < 0) { drop_ws(a, "CONNECTION LOST"); return; }
+    if (n < 0) {
+        td_log_printf("[net] 连接断开，准备重连");
+        drop_ws(a, "CONNECTION LOST");
+        return;
+    }
 
     int pong_ts = 0;
     if (td_proto_take_pong(a->proto, &pong_ts)) send_json(a, td_proto_msg_pong(pong_ts));
@@ -610,22 +725,89 @@ static void session_tick(app *a, long now) {
         a->next_remote_retry_ms = now + REMOTE_RETRY_MS;
         send_json(a, td_proto_msg_hello_remote());
     }
-    if (a->ready && !a->drop_token && now >= a->next_ping_ms) {
+    if (a->ws && !a->drop_token && now >= a->next_ping_ms) {
+        /* 心跳不看 ready：电脑端 8 秒没听到动静就掐掉会话，
+         * 哪怕还在握手阶段也得让电脑知道这边活着。 */
         a->next_ping_ms = now + PING_MS;
         send_json(a, td_proto_msg_ping((int)(now & 0x7fffffff)));
         td_proto_note_ping_sent(a->proto);
     }
 
+    if (a->ready && now - a->last_rx_ms > RX_TIMEOUT_MS) {
+        /* 电脑端每 1 秒会发一次 ping；这么久都没消息，说明链路已经废了，
+         * 主动断开重连，别抱着死连接干等。 */
+        td_log_printf("[net] %ld ms 没收到电脑消息，主动重连", now - a->last_rx_ms);
+        drop_ws(a, "电脑无响应");
+        return;
+    }
+
     if (a->ready && a->remote_allowed) {
-        double nx = 0, ny = 0;
-        int vx = td_input_axis(a->in, ABS_X);
-        int vy = td_input_axis(a->in, ABS_Y);
-        if (vx > DEADZONE) nx = (vx - DEADZONE) / (32768.0 - DEADZONE);
-        else if (vx < -DEADZONE) nx = (vx + DEADZONE) / (32768.0 - DEADZONE);
-        if (vy > DEADZONE) ny = -(vy - DEADZONE) / (32768.0 - DEADZONE);
-        else if (vy < -DEADZONE) ny = -(vy + DEADZONE) / (32768.0 - DEADZONE);
-        a->acc_x += nx * POINTER_SPEED;
-        a->acc_y += ny * POINTER_SPEED;
+        /* 摇杆选源：
+           - 同一个 (设备, code) 可能同时有 EV_ABS 与 EV_REL 两路数据（两套码值
+             都是 0x00/0x01 这套数字），只保留事件多的那一路；
+           - 有能用的绝对位置轴就用绝对位置（按中心/半量程归一化），
+             否则退回增量轴（每次上报的就是位移量）。 */
+        td_axis_info axes[64];
+        int n = td_input_axes(a->in, axes, 64);
+        td_axis_info use[64];
+        int nu = 0;
+        for (int i = 0; i < n; i++) {
+            int best = i;
+            for (int j = 0; j < n; j++)
+                if (axes[j].dev == axes[i].dev && axes[j].code == axes[i].code &&
+                    axes[j].events > axes[best].events)
+                    best = j;
+            int dup = 0;
+            for (int k = 0; k < nu; k++)
+                if (use[k].dev == axes[best].dev && use[k].code == axes[best].code) { dup = 1; break; }
+            if (dup) continue;
+            use[nu++] = axes[best];
+        }
+
+        int have_abs = 0;
+        for (int i = 0; i < nu; i++)
+            if (use[i].mode == TD_AXIS_ABS && use[i].seen) have_abs = 1;
+
+        double nx = 0, ny = 0;   /* 绝对位置：-1..1 */
+        double rx = 0, ry = 0;   /* 增量：像素 */
+        for (int i = 0; i < nu; i++) {
+            td_axis_info *ax = &use[i];
+            int is_x = ax->code == ABS_X || ax->code == ABS_RX;
+            int is_y = ax->code == ABS_Y || ax->code == ABS_RY;
+            if (!is_x && !is_y) continue;
+            double v = 0;
+            int is_rel = 0;
+            if (ax->mode == TD_AXIS_ABS) {
+                if (!ax->seen) continue;      /* 没收到过事件的轴不动指针 */
+                double center = 0, half = 0;
+                int has_cap = ax->has_abs_cap ? 1 : (ax->cap_max > ax->cap_min ? 1 : 0);
+                int cmin = ax->has_abs_cap ? ax->abs_min : ax->cap_min;
+                int cmax = ax->has_abs_cap ? ax->abs_max : ax->cap_max;
+                td_axis_center(cmin, cmax, ax->obs_min, ax->obs_max, has_cap, &center, &half);
+                if (half < POINTER_MIN_HALF) half = POINTER_MIN_HALF;
+                v = td_axis_norm((double)ax->value, center, half, DEADZONE_FRAC);
+            } else if (ax->mode == TD_AXIS_REL) {
+                /* 先取走累计位移：用不上也取走，免得它一直涨。 */
+                long long d = td_input_take_delta(a->in, ax->dev, ax->code, ax->rel);
+                if (have_abs) continue;       /* 同一根杆子有两路数据，只用绝对位置那路 */
+                if (!d) continue;
+                v = (double)d * POINTER_REL_GAIN;
+                is_rel = 1;
+            } else {
+                continue;
+            }
+            if (v > 8) v = 8;
+            if (v < -8) v = -8;
+            if (is_x) {
+                if (is_rel) rx += v; else nx += v;
+            } else {
+                /* 绝对位置轴按摇杆惯例（向上为正）取反；
+                   增量轴按鼠标惯例（向下为正）原样用。 */
+                if (is_rel) ry += v; else ny -= v;
+            }
+        }
+        a->acc_x += nx * POINTER_SPEED + rx;
+        a->acc_y += ny * POINTER_SPEED + ry;
         int dx = (int)a->acc_x, dy = (int)a->acc_y;
         if (dx || dy) {
             a->acc_x -= dx;
@@ -652,6 +834,9 @@ int main(void) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
+    td_log_init();
+    td_log_printf("[boot] tdh 启动 pid=%d", (int)getpid());
+
     a.ui = td_ui_new();
     if (!a.ui) {
         fprintf(stderr, "tdh: cannot create UI window\n");
@@ -666,7 +851,15 @@ int main(void) {
     else {
         a.in = td_input_open(a.input_path);
         if (a.in) td_input_set_cb(a.in, on_input, &a);
-        else fprintf(stderr, "tdh: 找不到输入设备 %s\n", a.input_path);
+        else td_log_printf("[input] 找不到输入设备 %s", a.input_path);
+    }
+
+    {
+        int port = HTTP_PORT;
+        const char *p = getenv("TDH_HTTP_PORT");
+        if (p && *p) port = atoi(p);
+        if (td_http_start(port, state_json) != 0)
+            td_log_printf("[http] 状态端口 %d 启动失败", port);
     }
 
     if (a.cfg.peer_ip[0]) {
@@ -684,6 +877,10 @@ int main(void) {
     while (!stop_flag) {
         long now = now_ms();
 
+        if (td_http_quit_requested()) {
+            td_log_printf("[boot] 收到退出请求，退出程序");
+            break;
+        }
         if (a.in) td_input_poll(a.in);
         discovery_tick(&a, now);
         if (!a.ws && now >= a.next_connect_ms && a.cfg.peer_ip[0])
@@ -711,6 +908,7 @@ int main(void) {
         if (a.quit_requested) break;
 
         td_ui_render(a.ui);
+        snapshot_update(&a);
 
         tick++;
         if (max_ticks && tick >= max_ticks) break;
@@ -719,6 +917,7 @@ int main(void) {
     }
 
     if (a.ws) td_ws_close(a.ws);
+    td_log_printf("[boot] 退出");
     if (a.in) td_input_close(a.in);
     if (a.proto) {
         td_proto_discover_stop(a.proto);

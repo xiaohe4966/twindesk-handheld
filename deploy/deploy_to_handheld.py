@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """通过掌机的 DarkOS Finder 接口把 TwinDesk 遥控端装到 TF 卡上。
 
-用法：python3 deploy_to_handheld.py [设备地址]
+用法：python3 deploy_to_handheld.py [设备地址] [备份后缀]
 默认设备 http://192.168.2.50:8080
+默认备份后缀 = 今天日期（YYYYMMDD）；同一天多次部署时给个不同后缀，
+免得第二次把第一次的备份覆盖掉。
 前提：先在仓库根目录跑过 deploy/build.sh 生成 deploy/tdh。
 """
 import datetime
@@ -12,6 +14,7 @@ import urllib.parse
 import urllib.request
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://192.168.2.50:8080"
+STAMP = sys.argv[2] if len(sys.argv) > 2 else datetime.date.today().strftime("%Y%m%d")
 HERE = __file__.rsplit("/", 1)[0]
 
 CONFIG = {
@@ -126,7 +129,7 @@ def ensure_dir(path, name):
 
 
 def main():
-    stamp = datetime.date.today().strftime("%Y%m%d")
+    stamp = STAMP
     ensure_dir("/ports", "tdh")
     # 覆盖前先在同目录留原件备份。
     backup("/ports/tdh/tdh", stamp)

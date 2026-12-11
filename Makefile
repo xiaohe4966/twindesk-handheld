@@ -28,6 +28,7 @@ TEST_DEPS_json   := src/td_json.c
 # Task 3 预登记：等 src/td_proto.c 与 test/test_proto.c 出现后自动生效。
 TEST_DEPS_proto  := src/td_proto.c src/td_json.c src/td_crypto.c
 TEST_DEPS_keys   := src/td_keys.c
+TEST_DEPS_axis   := src/td_axis.c
 
 test: $(TEST_BINS)
 	@if [ -z "$(strip $(TEST_BINS))" ]; then \
